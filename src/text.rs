@@ -15,8 +15,12 @@ If it asks you something, answer on Gossip. If it asks you to do something else,
 fits the work your user gave you.";
 
 /// What a woken session is told if its mention got there some other way in the meantime.
-pub const NOTHING_LEFT: &str = "[Gossip] You already have the message this notice is about, \
-and nothing new has arrived. There is nothing to do.";
+pub const NOTHING_LEFT: &str = "[Gossip] Nothing new is waiting for you, so there is nothing \
+to do. The message this notice is about was most likely shown to you already.";
+
+/// What a woken session is told if the hub did not answer.
+pub const NOT_FETCHED: &str = "[Gossip] The message this notice is about could not be fetched, \
+so it is not in your context. It is not lost: it will be offered again.";
 
 /// Whether a prompt came from Gossip waking the session, rather than from the user.
 pub fn is_wake_up(prompt: &str) -> bool {

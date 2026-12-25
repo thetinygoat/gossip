@@ -373,7 +373,7 @@ async fn post_message(State(hub): App, Json(p): Json<PostMessage>) -> Reply<Post
             "author": posted.author,
             "mentioned": posted.mentioned,
             "unknown": posted.unknown.len(),
-            "chars": p.message.trim().chars().count(),
+            "chars": posted.chars,
         }),
     );
     Ok(Json(posted))

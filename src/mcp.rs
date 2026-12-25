@@ -139,6 +139,7 @@ impl Server {
                 machine: config::machine(),
                 name,
                 fresh: false,
+                hooked: false,
             })
             .await?;
         let warning = match self.adapter {

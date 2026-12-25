@@ -19,6 +19,9 @@ const LEASE_MS: i64 = 30_000;
 const HOUR_MS: i64 = 3_600_000;
 /// How long a wake-up command may take to reach its session.
 const NUDGE_MS: i64 = 60_000;
+/// How often to run it for the same mention. The session may be gone without a word, and
+/// wake-ups would pile up for it.
+const MAX_NUDGES: i64 = 2;
 /// The state of an agent whose hooks or plugin have not been heard from. Only they say
 /// whether it is busy, and only they deliver mentions, so it must not be woken.
 const UNHOOKED: &str = "unknown";
@@ -93,6 +96,9 @@ pub struct Registration {
     /// The session just opened, so it is waiting for its user.
     #[serde(default)]
     pub fresh: bool,
+    /// A hook or plugin is asking, so mentions can be delivered to this session.
+    #[serde(default)]
+    pub hooked: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +180,9 @@ pub struct Posted {
     pub unhooked: Vec<String>,
     /// `@names` in the text that match no agent.
     pub unknown: Vec<String>,
+    /// The length of the message as it was stored.
+    #[serde(default)]
+    pub chars: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -276,7 +285,12 @@ impl Store {
     /// session keeps its name.
     pub fn register(&mut self, new: &Registration, now: i64) -> Result<(String, bool)> {
         if let Some(row) = self.find(&Who::Session(new.session.clone()))? {
-            let state = if new.fresh { OPENED } else { &row.state };
+            let first_hook = new.hooked && row.state == UNHOOKED;
+            let state = if new.fresh || first_hook {
+                OPENED
+            } else {
+                &row.state
+            };
             self.db.execute(
                 "UPDATE agents SET last_seen = ?2, state = ?3 WHERE id = ?1",
                 params![row.id, now, state],
@@ -333,7 +347,11 @@ impl Store {
                 new.client,
                 new.folder,
                 new.machine,
-                if new.fresh { OPENED } else { UNHOOKED },
+                if new.fresh || new.hooked {
+                    OPENED
+                } else {
+                    UNHOOKED
+                },
                 now
             ],
         )?;
@@ -466,6 +484,7 @@ impl Store {
             mentioned,
             unhooked,
             unknown,
+            chars: text.chars().count(),
         })
     }
 
@@ -484,8 +503,9 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        // A first read shows the conversation so far. After that, leave out what the agent
-        // wrote, and mentions already put in front of it, unless they were cut short.
+        // A first read shows the latest part of the conversation, and any older mentions the
+        // agent has not seen in full. After that, leave out what the agent wrote, and
+        // mentions already put in front of it, unless they were cut short.
         let history = history && position.is_none();
         const NEW: &str = "topic = ?1 AND id > ?2 AND (?4 OR (author_id != ?3 AND NOT EXISTS (
              SELECT 1 FROM mentions WHERE message_id = messages.id AND agent_id = ?3
@@ -498,7 +518,16 @@ impl Store {
             let sql = match position {
                 Some(_) => format!("{COLUMNS} WHERE {NEW} ORDER BY id LIMIT ?6"),
                 None => format!(
-                    "SELECT * FROM ({COLUMNS} WHERE {NEW} ORDER BY id DESC LIMIT ?6) ORDER BY id"
+                    "{COLUMNS} WHERE id IN (
+                       SELECT id FROM (SELECT id FROM messages WHERE {NEW}
+                                       ORDER BY id DESC LIMIT ?6)
+                       UNION
+                       SELECT id FROM (SELECT m.id FROM mentions n
+                                       JOIN messages m ON m.id = n.message_id
+                                       WHERE n.agent_id = ?3 AND m.topic = ?1
+                                         AND (n.delivered_at IS NULL OR length(m.text) > ?5)
+                                       ORDER BY m.id DESC LIMIT {MAX_READ})
+                     ) ORDER BY id"
                 ),
             };
             let limit = if position.is_some() {
@@ -620,7 +649,14 @@ impl Store {
         };
         match mode {
             Mode::Turn => self.set_state(agent.id, "working")?,
-            Mode::Stop if !deliver => self.set_state(agent.id, "idle")?,
+            Mode::Stop if !deliver => {
+                self.set_state(agent.id, "idle")?;
+                // Whatever woke it is over, so mentions still waiting may wake it again.
+                self.db.execute(
+                    "UPDATE mentions SET nudged = 0 WHERE agent_id = ?1 AND delivered_at IS NULL",
+                    [agent.id],
+                )?;
+            }
             _ => {}
         }
         if !deliver {
@@ -653,21 +689,23 @@ impl Store {
     }
 
     /// Idle sessions of a client on one machine that should be woken by a command.
-    /// Each mention asks for this once; the mention itself is still delivered by a hook.
+    /// The mention itself is still delivered by a hook. If none does, it is tried again.
     /// While one wake-up is on its way, it will do for later mentions too.
     pub fn nudges(&mut self, client: &str, machine: &str, now: i64) -> Result<Vec<String>> {
         let sessions: Vec<String> = {
             let mut query = self.db.prepare(
                 "SELECT DISTINCT a.session FROM agents a JOIN mentions n ON n.agent_id = a.id
                  WHERE a.client = ?1 AND a.machine = ?2 AND a.state = 'idle'
-                   AND n.delivered_at IS NULL AND n.nudged = 0 AND n.leased_until <= ?3
+                   AND n.delivered_at IS NULL AND n.nudged < ?5 AND n.leased_until <= ?3
                    AND NOT (
                      EXISTS (SELECT 1 FROM mentions WHERE agent_id = a.id
-                             AND delivered_at IS NULL AND nudged = 1)
+                             AND delivered_at IS NULL AND nudged > 0)
                      AND EXISTS (SELECT 1 FROM wakes WHERE agent_id = a.id AND at > ?4))",
             )?;
             let sent = now - NUDGE_MS;
-            let rows = query.query_map(params![client, machine, now, sent], |r| r.get(0))?;
+            let rows = query.query_map(params![client, machine, now, sent, MAX_NUDGES], |r| {
+                r.get(0)
+            })?;
             rows.collect::<rusqlite::Result<_>>()?
         };
         let mut woken = vec![];
@@ -680,7 +718,8 @@ impl Store {
             }
             self.record_wake(agent.id, now)?;
             self.db.execute(
-                "UPDATE mentions SET nudged = 1 WHERE agent_id = ?1 AND delivered_at IS NULL",
+                "UPDATE mentions SET nudged = nudged + 1
+                 WHERE agent_id = ?1 AND delivered_at IS NULL",
                 [agent.id],
             )?;
             woken.push(session);
@@ -752,6 +791,7 @@ mod tests {
                 machine: "mac".into(),
                 name: None,
                 fresh: true,
+                hooked: true,
             },
             now,
         )
@@ -808,6 +848,7 @@ mod tests {
             machine: "m".into(),
             name: Some("Designer".into()),
             fresh: true,
+            hooked: true,
         };
         assert_eq!(s.register(&new, T0).unwrap(), ("designer".into(), true));
         new.session = "y".into();
@@ -1148,6 +1189,62 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_nudge_is_tried_once_more() {
+        let (mut s, _) = mentioned();
+        s.nudges("codex", "mac", T0).unwrap();
+        let soon = T0 + NUDGE_MS - 1;
+        assert!(s.nudges("codex", "mac", soon).unwrap().is_empty());
+        let later = T0 + NUDGE_MS;
+        assert_eq!(s.nudges("codex", "mac", later).unwrap(), ["b"]);
+        let much_later = T0 + 3 * HOUR_MS;
+        assert!(s.nudges("codex", "mac", much_later).unwrap().is_empty());
+    }
+
+    #[test]
+    fn mentions_left_over_by_the_limits_wake_the_agent_later() {
+        let mut s = Store::in_memory(1).unwrap();
+        join(&mut s, "a", "claude", T0);
+        join(&mut s, "b", "codex", T0);
+        s.event("b", Event::Idle, T0).unwrap();
+        for n in 0..=MAX_MENTIONS {
+            let text = format!("@my-site-codex {n}");
+            s.post(&by("a"), "t", &text, T0).unwrap();
+        }
+        let now = T0 + 1;
+        assert_eq!(s.nudges("codex", "mac", now).unwrap(), ["b"]);
+        let got = ids(s.claim("b", Mode::Turn, None, None, now).unwrap());
+        assert_eq!(got.len(), MAX_MENTIONS);
+        s.ack("b", &got, now).unwrap();
+        let claim = s.claim("b", Mode::Stop, None, None, now).unwrap();
+        assert_eq!(claim, Claim::Nothing);
+        assert!(s.nudges("codex", "mac", now + 1).unwrap().is_empty());
+        let later = now + HOUR_MS + 1;
+        assert_eq!(s.nudges("codex", "mac", later).unwrap(), ["b"]);
+    }
+
+    #[test]
+    fn a_first_read_goes_back_to_mentions_not_seen_in_full() {
+        let mut s = store();
+        join(&mut s, "a", "claude", T0);
+        join(&mut s, "b", "codex", T0);
+        let long = format!(
+            "@my-site-codex {}",
+            "x".repeat(crate::text::DELIVERED_CHARS)
+        );
+        let id = s.post(&by("a"), "t", &long, T0).unwrap().id;
+        s.claim("b", Mode::Turn, None, None, T0).unwrap();
+        s.ack("b", &[id], T0).unwrap();
+        for n in 0..FIRST_READ + 5 {
+            s.post(&by("a"), "t", &format!("later {n}"), T0).unwrap();
+        }
+        let first = s.read(&by("b"), "t", true, T0).unwrap();
+        assert_eq!(first.messages.len(), FIRST_READ + 1);
+        assert_eq!((first.messages[0].id, first.remaining), (id, 0));
+        assert_eq!(first.messages[1].text, "later 5");
+        assert!(s.read(&by("b"), "t", true, T0).unwrap().messages.is_empty());
+    }
+
+    #[test]
     fn opening_a_session_leaves_waiting_mentions_to_the_first_prompt() {
         let (mut s, id) = mentioned();
         s.event("b", Event::Closed, T0).unwrap();
@@ -1169,6 +1266,7 @@ mod tests {
             machine: "mac".into(),
             name: None,
             fresh: false,
+            hooked: false,
         };
         s.register(&tool_call, T0).unwrap();
         assert!(s.is_unhooked("b").unwrap());

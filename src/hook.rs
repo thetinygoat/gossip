@@ -5,7 +5,7 @@
 
 use crate::client::Client;
 use crate::config::{self, Config};
-use crate::hub::{Deliveries, Inbox};
+use crate::hub::Inbox;
 use crate::store::{Event, Mode, Registration};
 use crate::text;
 use anyhow::Result;
@@ -72,6 +72,7 @@ async fn handle(client: &Client, client_id: &str, payload: &Payload) -> Result<(
             machine: config::machine(),
             name: None,
             fresh,
+            hooked: true,
         }
     };
     match event {
@@ -90,8 +91,12 @@ async fn handle(client: &Client, client_id: &str, payload: &Payload) -> Result<(
             client.event(session, kind).await?;
             let intro = joined.is_new.then_some(joined.intro);
             let nudged = payload.prompt.trim() == text::NUDGE;
-            deliver(client, session, Mode::Turn, |text| {
-                let text = text.or(nudged.then_some(text::NOTHING_LEFT));
+            deliver(client, session, Mode::Turn, |found| {
+                let text = match found {
+                    Ok(None) if nudged => Some(text::NOTHING_LEFT),
+                    Err(_) if nudged => Some(text::NOT_FETCHED),
+                    found => found.unwrap_or_default(),
+                };
                 let parts = intro.iter().map(String::as_str).chain(text);
                 let all = parts.collect::<Vec<_>>().join("\n\n");
                 (!all.is_empty()).then(|| context(event, &all))
@@ -99,14 +104,17 @@ async fn handle(client: &Client, client_id: &str, payload: &Payload) -> Result<(
             .await
         }
         "PostToolUse" => {
-            deliver(client, session, Mode::Turn, |text| {
-                text.map(|t| context(event, t))
+            deliver(client, session, Mode::Turn, |found| {
+                found.ok().flatten().map(|t| context(event, t))
             })
             .await
         }
         "Stop" => {
             let block = |text: &str| json!({ "decision": "block", "reason": text });
-            deliver(client, session, Mode::Stop, |text| text.map(block)).await
+            deliver(client, session, Mode::Stop, |found| {
+                found.ok().flatten().map(block)
+            })
+            .await
         }
         "Interrupt" => client.event(session, Event::Interrupted).await,
         "SessionEnd" => client.event(session, Event::Closed).await,
@@ -129,7 +137,7 @@ async fn deliver(
     client: &Client,
     session: &str,
     mode: Mode,
-    answer: impl FnOnce(Option<&str>) -> Option<serde_json::Value>,
+    answer: impl FnOnce(Result<Option<&str>, &anyhow::Error>) -> Option<serde_json::Value>,
 ) -> Result<()> {
     let ask = Inbox {
         sessions: vec![session.into()],
@@ -139,18 +147,15 @@ async fn deliver(
         wait_s: 0,
     };
     // An answer without mentions may still have something to say.
-    let found = client.inbox(&ask).await.unwrap_or_else(|e| {
-        eprintln!("gossip: {e:#}");
-        Deliveries::default()
-    });
-    let delivery = found.deliveries.first();
-    if let Some(answer) = answer(delivery.map(|d| d.text.as_str())) {
+    let found = client.inbox(&ask).await;
+    let delivery = found.as_ref().map(|found| found.deliveries.first());
+    if let Some(answer) = answer(delivery.map(|d| d.map(|d| d.text.as_str()))) {
         print(&answer)?;
     }
-    match delivery {
-        Some(delivery) => client.ack(session, &delivery.ids).await,
-        None => Ok(()),
+    if let Some(delivery) = found?.deliveries.first() {
+        client.ack(session, &delivery.ids).await?;
     }
+    Ok(())
 }
 
 /// Sits in the background of an idle Claude Code session. Exiting with status 2

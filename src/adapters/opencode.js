@@ -64,6 +64,7 @@ export default {
         client: "opencode",
         folder: basename(session.location?.directory ?? ctx.location.directory),
         machine: machine(),
+        hooked: true,
       })
       await ctx.session.instructions.entry.put({ sessionID, key: "gossip", value: intro })
       if (!joined.has(sessionID)) {

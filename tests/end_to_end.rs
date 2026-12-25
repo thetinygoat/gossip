@@ -376,6 +376,86 @@ fn an_idle_codex_session_is_woken_by_command() {
     assert!(added(&late).contains("nothing to do"), "{late}");
 }
 
+/// A hub whose inbox is broken, for as many requests as one hook makes.
+fn broken_hub() -> String {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = BufReader::new(stream.unwrap());
+            let (mut path, mut length) = (String::new(), 0);
+            stream.read_line(&mut path).unwrap();
+            loop {
+                let mut line = String::new();
+                stream.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            stream.read_exact(&mut vec![0; length]).unwrap();
+            let (status, body) = if path.contains("/v1/register") {
+                ("200 OK", r#"{"name":"x","is_new":false,"intro":""}"#)
+            } else if path.contains("/v1/inbox") {
+                ("500 Internal Server Error", r#"{"error":"broken"}"#)
+            } else {
+                ("200 OK", "null")
+            };
+            let length = body.len();
+            let head = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\n");
+            let rest = format!("content-length: {length}\r\nconnection: close\r\n\r\n{body}");
+            stream
+                .get_mut()
+                .write_all((head + &rest).as_bytes())
+                .unwrap();
+        }
+    });
+    url
+}
+
+#[test]
+fn a_notice_does_not_claim_to_be_done_when_the_hub_failed() {
+    let home = tempfile::tempdir().unwrap();
+    let mut child = gossip(home.path())
+        .args(["hook", "codex"])
+        .env("GOSSIP_URL", broken_hub())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let payload = json!({
+        "session_id": "x1",
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": gossip::text::NUDGE,
+    });
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(payload.to_string().as_bytes()).unwrap();
+    drop(input);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("broken"));
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("could not be fetched"), "{said}");
+}
+
+#[test]
+fn hooks_that_first_run_while_compacting_count_as_working() {
+    let hub = Hub::start();
+    hub.hook_with(
+        "codex",
+        "x1",
+        "SessionStart",
+        json!({ "source": "compact" }),
+    );
+    let mut codex = hub.mcp("codex");
+    let said = codex.text("read", json!({ "topic": "t" }), json!({ "threadId": "x1" }));
+    assert_eq!(said, "No new messages.");
+}
+
 #[test]
 fn a_session_without_working_hooks_is_told_so() {
     let hub = Hub::start();
@@ -446,7 +526,7 @@ fn the_hub_logs_posts_as_json_without_their_text() {
     let hub = Hub::start();
     let mut mcp = hub.mcp("codex");
     let meta = json!({ "threadId": "x" });
-    let ghost = json!({ "topic": "API", "message": "secret words\nfor @ghost\n" });
+    let ghost = json!({ "topic": "API", "message": "secret\0 words\nfor @ghost\n" });
     mcp.text("post", ghost, meta.clone());
     mcp.text(
         "post",

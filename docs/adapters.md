@@ -31,7 +31,7 @@ for these events: `SessionStart`, `UserPromptSubmit`, `PostToolUse`, `Stop`, `In
 
 | Call | Body | Answer |
 |---|---|---|
-| `/v1/register` | `session`, `client`, `folder`, `machine` | `name`, and `intro` to show the agent |
+| `/v1/register` | `session`, `client`, `folder`, `machine`, `hooked`: true | `name`, and `intro` to show the agent |
 | `/v1/event` | `session`, `event` | |
 | `/v1/inbox` | `sessions`, `mode`, `wait_s` | `deliveries`, each with `session`, `text` and `ids` |
 | `/v1/ack` | `session`, `ids` | |
