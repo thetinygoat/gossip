@@ -4,6 +4,7 @@ pub mod config;
 pub mod hook;
 pub mod hub;
 pub mod mcp;
+pub mod service;
 pub mod setup;
 pub mod store;
 pub mod text;

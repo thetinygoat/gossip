@@ -754,6 +754,82 @@ fn script(dir: &Path, name: &str, body: &str) {
 }
 
 #[test]
+fn the_service_is_installed_updated_and_removed() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let bin = home.join("bin");
+    let port = {
+        let any = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        any.local_addr().unwrap().port()
+    };
+    // Stands in for systemd and launchd: starts and stops the hub, and notes the calls.
+    let manager = format!(
+        "cd '{0}'; echo \"$@\" >> log\n\
+         stop() {{ [ -f pid ] && kill $(cat pid) && rm pid; }}\n\
+         case \"$*\" in\n\
+         *'enable --now'*|bootstrap*)\n\
+         GOSSIP_HOME='{0}/.gossip' {BIN} serve --listen 0.0.0.0:{port} >/dev/null 2>&1 &\n\
+         echo $! > pid;;\n\
+         *stop*|bootout*) stop;;\n\
+         esac",
+        home.display()
+    );
+    script(&bin, "systemctl", &manager);
+    script(&bin, "launchctl", &manager);
+    script(&bin, "loginctl", "echo yes");
+    let run = |args: &[&str]| {
+        let out = gossip(home)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .arg("service")
+            .args(args)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        (
+            out.status.success(),
+            said,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let listen = format!("0.0.0.0:{port}");
+    let token = || {
+        let config = std::fs::read(home.join(".gossip/config.json")).unwrap();
+        let config: Value = serde_json::from_slice(&config).unwrap();
+        config["token"].as_str().unwrap().to_string()
+    };
+
+    let (ok, said, error) = run(&["install", "--listen", &listen]);
+    assert!(ok, "{error}");
+    assert!(said.contains("running in the background") && said.contains("Created a password"));
+    let first = token();
+    assert_eq!(first.len(), 64);
+    assert!(!said.contains(&first));
+    let file = if cfg!(target_os = "macos") {
+        home.join("Library/LaunchAgents/gossip.hub.plist")
+    } else {
+        home.join(".config/systemd/user/gossip.service")
+    };
+    assert!(std::fs::read_to_string(&file).unwrap().contains(&listen));
+
+    // Again, as after an update: the password stays.
+    let (ok, said, error) = run(&["install", "--listen", &listen, "--wakes-per-hour", "3"]);
+    assert!(ok, "{error}");
+    assert!(!said.contains("Created a password"));
+    assert_eq!(token(), first);
+
+    let (ok, said, _) = run(&["remove"]);
+    assert!(ok && said.contains("Stopped and removed"), "{said}");
+    assert!(!file.exists() && home.join(".gossip/hub.db").exists());
+    assert!(run(&["remove"]).1.contains("not installed"));
+
+    // A hub someone started by hand is in the way.
+    let _taken = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let (ok, _, error) = run(&["install", "--listen", &listen]);
+    assert!(!ok && error.contains("stop it first"), "{error}");
+    assert!(!file.exists());
+}
+
+#[test]
 fn setup_adds_its_settings_and_removes_only_those() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path();

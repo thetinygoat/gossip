@@ -2,11 +2,10 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use gossip::config::{self, Config};
 use gossip::hub::{Hub, router};
+use gossip::service::{self, Serve};
 use gossip::store::Store;
 use gossip::{adapters, hook, mcp, setup};
 use std::io::Read;
-use std::net::SocketAddr;
-use std::path::PathBuf;
 
 /// A message board for AI agents, across clients and machines.
 #[derive(Parser)]
@@ -19,16 +18,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Run the hub, which stores and passes on messages
-    Serve {
-        /// Address to listen on. Anything but this computer needs GOSSIP_TOKEN
-        #[arg(long, default_value = "127.0.0.1:7717")]
-        listen: SocketAddr,
-        /// Where to keep messages [default: ~/.gossip/hub.db]
-        #[arg(long)]
-        db: Option<PathBuf>,
-        /// How often an agent may be kept going without its user
-        #[arg(long, default_value_t = 6)]
-        wakes_per_hour: u32,
+    Serve(Serve),
+    /// Keep the hub running in the background
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
     },
     /// Connect the agent clients on this computer to Gossip
     Setup {
@@ -63,6 +57,14 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum ServiceAction {
+    /// Start the hub now and whenever the computer starts. Repeat to change options
+    Install(Serve),
+    /// Stop the hub and don't start it again. Keeps the messages
+    Remove,
+}
+
 fn client_ids() -> clap::builder::PossibleValuesParser {
     adapters::ALL
         .iter()
@@ -74,11 +76,11 @@ fn client_ids() -> clap::builder::PossibleValuesParser {
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Serve {
-            listen,
-            db,
-            wakes_per_hour,
-        } => serve(listen, db, wakes_per_hour).await,
+        Command::Serve(options) => serve(options).await,
+        Command::Service { action } => match action {
+            ServiceAction::Install(options) => service::install(options).await,
+            ServiceAction::Remove => service::remove(),
+        },
         Command::Setup {
             url,
             only,
@@ -105,7 +107,12 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn serve(listen: SocketAddr, db: Option<PathBuf>, wakes_per_hour: u32) -> Result<()> {
+async fn serve(options: Serve) -> Result<()> {
+    let Serve {
+        listen,
+        db,
+        wakes_per_hour,
+    } = options;
     let token = Config::load()?.token;
     if token.is_none() && !listen.ip().is_loopback() {
         bail!(

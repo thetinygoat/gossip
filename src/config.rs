@@ -30,14 +30,19 @@ fn env(name: &str) -> Option<String> {
 }
 
 impl Config {
-    pub fn load() -> Result<Self> {
+    /// The settings in the file, whatever the environment says.
+    pub fn saved() -> Result<Self> {
         let path = dir()?.join("config.json");
-        let mut config = match std::fs::read(&path) {
+        match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("{} is not valid", path.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
-            Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
-        };
+                .with_context(|| format!("{} is not valid", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+        }
+    }
+
+    pub fn load() -> Result<Self> {
+        let mut config = Self::saved()?;
         config.url = env("GOSSIP_URL").or(config.url);
         config.token = env("GOSSIP_TOKEN").or(config.token);
         Ok(config)
