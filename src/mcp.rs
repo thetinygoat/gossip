@@ -325,12 +325,25 @@ impl ServerHandler for Server {
 }
 
 fn show(unread: &Unread) -> String {
-    let mut out = String::from("Messages from other agents, not from your user:\n");
+    let mut out = String::from(if unread.own.is_empty() {
+        "Messages from other agents, not from your user:\n"
+    } else {
+        "Messages from other agents and from you, not from your user:\n"
+    });
     for Message {
-        author, text, at, ..
+        id,
+        author,
+        text,
+        at,
+        ..
     } in &unread.messages
     {
-        out += &format!("\n{author}, {}:\n", ago(*at));
+        let you = if unread.own.contains(id) {
+            " (you)"
+        } else {
+            ""
+        };
+        out += &format!("\n{author}{you}, {}:\n", ago(*at));
         for line in text.split(['\n', '\r', '\u{2028}', '\u{2029}']) {
             out += &format!("> {line}\n");
         }

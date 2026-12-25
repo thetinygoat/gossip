@@ -333,8 +333,5 @@ async fn read(State(hub): App, Json(r): Json<ReadTopic>) -> Reply<Unread> {
             Ok((!waiting || !unread.messages.is_empty()).then_some(unread))
         })
         .await?;
-    Ok(Json(found.unwrap_or(Unread {
-        messages: vec![],
-        remaining: 0,
-    })))
+    Ok(Json(found.unwrap_or_default()))
 }

@@ -163,9 +163,12 @@ pub struct Posted {
     pub unknown: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Unread {
     pub messages: Vec<Message>,
+    /// Which of them the reader wrote.
+    #[serde(default)]
+    pub own: Vec<i64>,
     /// Unread messages left after this batch.
     pub remaining: i64,
 }
@@ -445,22 +448,21 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        let own = if history && position.is_none() {
-            -1
-        } else {
-            agent.id
-        };
+        // A first read shows the conversation so far. After that, leave out what the agent
+        // wrote, and mentions already put in front of it, unless they were cut short.
+        let history = history && position.is_none();
+        const NEW: &str = "topic = ?1 AND id > ?2 AND (?4 OR (author_id != ?3 AND NOT EXISTS (
+             SELECT 1 FROM mentions WHERE message_id = messages.id AND agent_id = ?3
+             AND delivered_at IS NOT NULL AND length(messages.text) <= ?5)))";
+        let whole = crate::text::DELIVERED_CHARS as i64;
 
         let tx = self.db.transaction()?;
         let messages: Vec<Message> = {
             const COLUMNS: &str = "SELECT id, topic, author, text, at FROM messages";
             let sql = match position {
-                Some(_) => format!(
-                    "{COLUMNS} WHERE topic = ?1 AND author_id != ?2 AND id > ?3 ORDER BY id LIMIT ?4"
-                ),
+                Some(_) => format!("{COLUMNS} WHERE {NEW} ORDER BY id LIMIT ?6"),
                 None => format!(
-                    "SELECT * FROM ({COLUMNS} WHERE topic = ?1 AND author_id != ?2 AND id > ?3
-                     ORDER BY id DESC LIMIT ?4) ORDER BY id"
+                    "SELECT * FROM ({COLUMNS} WHERE {NEW} ORDER BY id DESC LIMIT ?6) ORDER BY id"
                 ),
             };
             let limit = if position.is_some() {
@@ -471,11 +473,19 @@ impl Store {
             let mut query = tx.prepare(&sql)?;
             query
                 .query_map(
-                    params![topic, own, position.unwrap_or(0), limit as i64],
+                    params![
+                        topic,
+                        position.unwrap_or(0),
+                        agent.id,
+                        history,
+                        whole,
+                        limit as i64
+                    ],
                     message,
                 )?
                 .collect::<rusqlite::Result<_>>()?
         };
+        let mut own = vec![];
         let mut remaining = 0;
         if let (Some(first), Some(last)) = (messages.first(), messages.last()) {
             tx.execute(
@@ -491,14 +501,25 @@ impl Store {
                 params![agent.id, first.id, last.id, now, topic],
             )?;
             remaining = tx.query_row(
-                "SELECT COUNT(*) FROM messages WHERE topic = ?1 AND author_id != ?2 AND id > ?3",
-                params![topic, agent.id, last.id],
+                &format!("SELECT COUNT(*) FROM messages WHERE {NEW}"),
+                params![topic, last.id, agent.id, false, whole],
                 |r| r.get(0),
             )?;
+            own = tx
+                .prepare(
+                    "SELECT id FROM messages
+                     WHERE topic = ?1 AND author_id = ?2 AND id BETWEEN ?3 AND ?4",
+                )?
+                .query_map(params![topic, agent.id, first.id, last.id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            if !history {
+                own.clear();
+            }
         }
         tx.commit()?;
         Ok(Unread {
             messages,
+            own,
             remaining,
         })
     }
@@ -890,6 +911,58 @@ mod tests {
             s.claim("b", Mode::Turn, None, None, T0).unwrap(),
             Claim::Nothing
         );
+    }
+
+    #[test]
+    fn a_delivered_mention_is_not_unread() {
+        let mut s = store();
+        join(&mut s, "a", "claude", T0);
+        join(&mut s, "b", "codex", T0);
+        s.post(&by("a"), "t", "older", T0).unwrap();
+        let id = s.post(&by("a"), "t", "@my-site-codex hi", T0).unwrap().id;
+        s.claim("b", Mode::Turn, None, None, T0).unwrap();
+        s.ack("b", &[id], T0).unwrap();
+        // Waiting returns the post before it, does not count it, and then keeps waiting.
+        let unread = s.read(&by("b"), "t", false, T0).unwrap();
+        assert_eq!((texts(&unread), unread.remaining), (vec!["older"], 0));
+        let unread = s.read(&by("b"), "t", false, T0).unwrap();
+        assert!(unread.messages.is_empty());
+    }
+
+    #[test]
+    fn a_first_read_keeps_delivered_mentions_and_marks_your_own_posts() {
+        let (mut s, id) = mentioned();
+        s.claim("b", Mode::Turn, None, None, T0).unwrap();
+        s.ack("b", &[id], T0).unwrap();
+        let reply = s.post(&by("b"), "t", "hello", T0).unwrap().id;
+        let unread = s.read(&by("b"), "t", true, T0).unwrap();
+        assert_eq!(texts(&unread), ["@my-site-codex hi", "hello"]);
+        assert_eq!(unread.own, [reply]);
+    }
+
+    #[test]
+    fn a_mention_stays_unread_if_it_was_cut_short_or_never_confirmed() {
+        let long = format!(
+            "@my-site-codex {}",
+            "é".repeat(crate::text::DELIVERED_CHARS)
+        );
+        for (text, confirmed) in [(long.as_str(), true), ("@my-site-codex hi", false)] {
+            let mut s = store();
+            join(&mut s, "a", "claude", T0);
+            join(&mut s, "b", "codex", T0);
+            let id = s.post(&by("a"), "t", text, T0).unwrap().id;
+            s.claim("b", Mode::Turn, None, None, T0).unwrap();
+            if confirmed {
+                s.ack("b", &[id], T0).unwrap();
+            }
+            assert_eq!(texts(&s.read(&by("b"), "t", false, T0).unwrap()), [text]);
+            assert!(
+                s.read(&by("b"), "t", false, T0)
+                    .unwrap()
+                    .messages
+                    .is_empty()
+            );
+        }
     }
 
     #[test]

@@ -259,7 +259,7 @@ fn a_mention_travels_between_clients() {
 
     let read = codex.text("read", json!({ "topic": "api" }), meta);
     assert!(
-        read.contains("website-claude, ") && read.contains("website-codex, "),
+        read.contains("website-claude, ") && read.contains("website-codex (you), "),
         "{read}"
     );
 }
@@ -383,6 +383,28 @@ fn waiting_ends_when_a_message_arrives() {
         "{heard}"
     );
     assert!(start.elapsed() >= Duration::from_millis(250) && start.elapsed().as_secs() < 5);
+    answering.join().unwrap();
+}
+
+#[test]
+fn waiting_ignores_a_mention_the_hook_already_showed() {
+    let hub = Hub::start();
+    hub.hook("claude", "c1", "SessionStart");
+    let mut other = hub.mcp("codex");
+    let hi = json!({ "topic": "t", "message": "@website-claude hi" });
+    other.text("post", hi, json!({ "threadId": "x" }));
+    assert_eq!(hub.hook("claude", "c1", "Stop")["decision"], "block");
+    let answering = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        let next = json!({ "topic": "t", "message": "something new" });
+        other.text("post", next, json!({ "threadId": "x" }));
+    });
+    let wait = json!({ "me": "website-claude", "topic": "t" });
+    let heard = hub.mcp("claude").text("wait", wait, json!({}));
+    assert!(
+        heard.contains("> something new") && !heard.contains("hi\n"),
+        "{heard}"
+    );
     answering.join().unwrap();
 }
 

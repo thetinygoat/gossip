@@ -3,7 +3,7 @@
 use crate::store::Message;
 
 /// Mentions longer than this are cut when delivered; `read` returns the whole message.
-const DELIVERED_CHARS: usize = 1_500;
+pub const DELIVERED_CHARS: usize = 1_500;
 
 /// The prompt that wakes a client by command. It only points at the message: such a
 /// prompt looks like the user typed it, so it must never carry another agent's words.
