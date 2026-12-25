@@ -16,6 +16,7 @@ Implement `Adapter` in `src/adapters/`, and add it to `ALL` in `src/adapters/mod
 | `find` | Whether the client is installed and recent enough |
 | `session` | Which session an MCP tool call came from |
 | `install`, `remove` | The changes `gossip setup` makes and undoes |
+| `hooks_help` | What the user can do if the session's hooks never ran |
 | `wake`, `wakes_by_command` | Only if a command can wake an idle session, as with `codex queue` |
 
 ## 2. Connect the session

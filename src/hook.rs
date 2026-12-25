@@ -89,7 +89,9 @@ async fn handle(client: &Client, client_id: &str, payload: &Payload) -> Result<(
             let kind = if woken { Event::Working } else { Event::Prompt };
             client.event(session, kind).await?;
             let intro = joined.is_new.then_some(joined.intro);
+            let nudged = payload.prompt.trim() == text::NUDGE;
             deliver(client, session, Mode::Turn, |text| {
+                let text = text.or(nudged.then_some(text::NOTHING_LEFT));
                 let parts = intro.iter().map(String::as_str).chain(text);
                 let all = parts.collect::<Vec<_>>().join("\n\n");
                 (!all.is_empty()).then(|| context(event, &all))

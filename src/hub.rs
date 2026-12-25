@@ -35,6 +35,9 @@ pub struct Registered {
     pub name: String,
     /// The hub had not seen this session before.
     pub is_new: bool,
+    /// No hook or plugin has reported on this session, so mentions cannot be delivered.
+    #[serde(default)]
+    pub unhooked: bool,
     /// What to tell the agent about its name and Gossip.
     pub intro: String,
 }
@@ -266,12 +269,14 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 async fn register(State(hub): App, Json(new): Json<Registration>) -> Reply<Registered> {
-    let (name, is_new) = hub.with(|s, now| s.register(&new, now))?;
+    let ((name, is_new), unhooked) =
+        hub.with(|s, now| Ok((s.register(&new, now)?, s.is_unhooked(&new.session)?)))?;
     hub.notify();
     Ok(Json(Registered {
         intro: text::intro(&name),
         name,
         is_new,
+        unhooked,
     }))
 }
 

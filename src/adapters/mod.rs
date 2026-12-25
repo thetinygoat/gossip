@@ -42,6 +42,11 @@ pub trait Adapter: Sync {
         false
     }
 
+    /// What the user can do if tool calls arrive from a session but its hooks never ran.
+    fn hooks_help(&self) -> &'static str {
+        "restart this session, so that it loads Gossip's hooks"
+    }
+
     /// What `gossip setup` changes. Must be safe to repeat.
     fn install(&self, gossip: &Path, options: &Options) -> Result<Vec<Change>>;
 

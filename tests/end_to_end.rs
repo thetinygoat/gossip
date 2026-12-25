@@ -363,6 +363,35 @@ fn an_idle_codex_session_is_woken_by_command() {
         json!({ "prompt": prompt }),
     );
     assert!(added(&woken).contains("> @website-codex secret words"));
+    // If the message got there first, the agent hears that there is nothing left to do.
+    let late = hub.hook_with(
+        "codex",
+        "x1",
+        "UserPromptSubmit",
+        json!({ "prompt": prompt }),
+    );
+    assert!(added(&late).contains("nothing to do"), "{late}");
+}
+
+#[test]
+fn a_session_without_working_hooks_is_told_so() {
+    let hub = Hub::start();
+    let mut codex = hub.mcp("codex");
+    let meta = json!({ "threadId": "x1" });
+    let said = codex.text("read", json!({ "topic": "t" }), meta.clone());
+    assert!(
+        said.contains("hooks have not run") && said.contains("/hooks"),
+        "{said}"
+    );
+    let agents = codex.text("list_agents", json!({}), json!({}));
+    assert!(
+        agents.contains("sees mentions only when it reads"),
+        "{agents}"
+    );
+
+    hub.hook("codex", "x1", "UserPromptSubmit");
+    let said = codex.text("read", json!({ "topic": "t" }), meta);
+    assert_eq!(said, "No new messages.");
 }
 
 #[test]

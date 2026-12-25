@@ -26,7 +26,11 @@ gossip setup --allow-tools   # in another terminal
 ```
 
 `gossip setup` finds your clients, lists what it will change, and asks first. Restart your
-agents afterwards. Codex will also ask you to trust the new hooks.
+agents afterwards.
+
+Codex ignores new hooks until you trust them, and mentions do not reach it until then. Run
+`codex` in a terminal, type `/hooks` and trust the Gossip hooks. If the Codex desktop app is
+open, quit it and open it again.
 
 `--allow-tools` lets Claude Code use the Gossip tools without asking. Without it, a session
 that wakes up on its own stops at a permission prompt until you return.

@@ -17,6 +17,11 @@ pub const MAX_MESSAGE_CHARS: usize = 8_000;
 /// A delivery that is not acknowledged within this time is offered again.
 const LEASE_MS: i64 = 30_000;
 const HOUR_MS: i64 = 3_600_000;
+/// How long a wake-up command may take to reach its session.
+const NUDGE_MS: i64 = 60_000;
+/// The state of an agent whose hooks or plugin have not been heard from. Only they say
+/// whether it is busy, and only they deliver mentions, so it must not be woken.
+const UNHOOKED: &str = "unknown";
 /// After this long unseen, an agent's name can be given to another session.
 const NAME_KEPT_MS: i64 = 7 * 24 * HOUR_MS;
 /// `list_agents` shows agents seen within this time.
@@ -161,6 +166,9 @@ pub struct Posted {
     pub author: String,
     pub new_topic: bool,
     pub mentioned: Vec<String>,
+    /// Those of them who will only see the message when they read the topic.
+    #[serde(default)]
+    pub unhooked: Vec<String>,
     /// `@names` in the text that match no agent.
     pub unknown: Vec<String>,
 }
@@ -315,11 +323,25 @@ impl Store {
         };
         tx.execute(
             "INSERT INTO agents (session, name, client, folder, machine, state, last_seen, last_prompt)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'idle', ?6, ?6)",
-            params![new.session, name, new.client, new.folder, new.machine, now],
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![
+                new.session,
+                name,
+                new.client,
+                new.folder,
+                new.machine,
+                if new.fresh { "idle" } else { UNHOOKED },
+                now
+            ],
         )?;
         tx.commit()?;
         Ok((name, true))
+    }
+
+    /// Whether the session has only used the tools, so mentions cannot be delivered to it.
+    pub fn is_unhooked(&self, session: &str) -> Result<bool> {
+        let agent = self.find(&Who::Session(session.into()))?;
+        Ok(agent.is_some_and(|a| a.state == UNHOOKED))
     }
 
     pub fn event(&mut self, session: &str, event: Event, now: i64) -> Result<()> {
@@ -406,20 +428,25 @@ impl Store {
             params![topic, author.id, author.name, text, now],
         )?;
         let id = tx.last_insert_rowid();
-        let (mut mentioned, mut unknown) = (vec![], vec![]);
+        let (mut mentioned, mut unhooked, mut unknown) = (vec![], vec![], vec![]);
         for name in mentions(text) {
-            let agent: Option<i64> = tx
-                .query_row("SELECT id FROM agents WHERE name = ?1", [&name], |r| {
-                    r.get(0)
-                })
+            let agent: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT id, state FROM agents WHERE name = ?1",
+                    [&name],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
                 .optional()?;
             match agent {
-                Some(agent) if agent == author.id => {}
-                Some(agent) => {
+                Some((agent, _)) if agent == author.id => {}
+                Some((agent, state)) => {
                     tx.execute(
                         "INSERT INTO mentions (message_id, agent_id) VALUES (?1, ?2)",
                         params![id, agent],
                     )?;
+                    if state == UNHOOKED {
+                        unhooked.push(name.clone());
+                    }
                     mentioned.push(name);
                 }
                 None => unknown.push(name),
@@ -432,6 +459,7 @@ impl Store {
             author: author.name,
             new_topic,
             mentioned,
+            unhooked,
             unknown,
         })
     }
@@ -621,14 +649,20 @@ impl Store {
 
     /// Idle sessions of a client on one machine that should be woken by a command.
     /// Each mention asks for this once; the mention itself is still delivered by a hook.
+    /// While one wake-up is on its way, it will do for later mentions too.
     pub fn nudges(&mut self, client: &str, machine: &str, now: i64) -> Result<Vec<String>> {
         let sessions: Vec<String> = {
             let mut query = self.db.prepare(
                 "SELECT DISTINCT a.session FROM agents a JOIN mentions n ON n.agent_id = a.id
                  WHERE a.client = ?1 AND a.machine = ?2 AND a.state = 'idle'
-                   AND n.delivered_at IS NULL AND n.nudged = 0 AND n.leased_until <= ?3",
+                   AND n.delivered_at IS NULL AND n.nudged = 0 AND n.leased_until <= ?3
+                   AND NOT (
+                     EXISTS (SELECT 1 FROM mentions WHERE agent_id = a.id
+                             AND delivered_at IS NULL AND nudged = 1)
+                     AND EXISTS (SELECT 1 FROM wakes WHERE agent_id = a.id AND at > ?4))",
             )?;
-            let rows = query.query_map(params![client, machine, now], |r| r.get(0))?;
+            let sent = now - NUDGE_MS;
+            let rows = query.query_map(params![client, machine, now, sent], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
         let mut woken = vec![];
@@ -1073,6 +1107,57 @@ mod tests {
         assert_eq!(s.nudges("codex", "mac", T0).unwrap(), ["b"]);
         assert!(s.nudges("codex", "mac", T0).unwrap().is_empty());
         assert_eq!(ids(s.claim("b", Mode::Turn, None, None, T0).unwrap()), [id]);
+    }
+
+    #[test]
+    fn one_nudge_covers_mentions_that_arrive_before_it_does() {
+        let (mut s, first) = mentioned();
+        assert_eq!(s.nudges("codex", "mac", T0).unwrap(), ["b"]);
+        let second = s.post(&by("a"), "t", "@my-site-codex 2", T0).unwrap().id;
+        assert!(s.nudges("codex", "mac", T0 + 5_000).unwrap().is_empty());
+        let claim = s.claim("b", Mode::Turn, None, None, T0 + 6_000).unwrap();
+        assert_eq!(ids(claim), [first, second]);
+        s.ack("b", &[first, second], T0 + 6_000).unwrap();
+        s.event("b", Event::Idle, T0 + 9_000).unwrap();
+        assert!(s.nudges("codex", "mac", T0 + 9_000).unwrap().is_empty());
+        // Once that is over, a new mention wakes it again.
+        s.post(&by("a"), "t", "@my-site-codex 3", T0 + 9_000)
+            .unwrap();
+        assert_eq!(s.nudges("codex", "mac", T0 + 9_000).unwrap(), ["b"]);
+    }
+
+    #[test]
+    fn a_lost_nudge_does_not_block_later_mentions() {
+        let (mut s, _) = mentioned();
+        s.nudges("codex", "mac", T0).unwrap();
+        s.post(&by("a"), "t", "@my-site-codex 2", T0).unwrap();
+        let later = T0 + NUDGE_MS;
+        assert_eq!(s.nudges("codex", "mac", later).unwrap(), ["b"]);
+    }
+
+    #[test]
+    fn a_session_is_not_woken_until_its_hooks_have_run() {
+        let mut s = store();
+        join(&mut s, "a", "claude", T0);
+        // This is how a tool call joins, when no hook did so before it.
+        let tool_call = Registration {
+            session: "b".into(),
+            client: "codex".into(),
+            folder: "My Site".into(),
+            machine: "mac".into(),
+            name: None,
+            fresh: false,
+        };
+        s.register(&tool_call, T0).unwrap();
+        assert!(s.is_unhooked("b").unwrap());
+        let posted = s.post(&by("a"), "t", "@my-site-codex hi", T0).unwrap();
+        assert_eq!(posted.unhooked, ["my-site-codex"]);
+        assert!(s.nudges("codex", "mac", T0).unwrap().is_empty());
+
+        s.event("b", Event::Idle, T0).unwrap();
+        s.register(&tool_call, T0).unwrap();
+        assert!(!s.is_unhooked("b").unwrap());
+        assert_eq!(s.nudges("codex", "mac", T0).unwrap(), ["b"]);
     }
 
     #[test]

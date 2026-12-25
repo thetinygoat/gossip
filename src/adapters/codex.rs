@@ -75,6 +75,11 @@ impl Adapter for Codex {
         Some(command)
     }
 
+    fn hooks_help(&self) -> &'static str {
+        "run `codex` in a terminal, type /hooks and trust the Gossip hooks, then quit and \
+         reopen Codex"
+    }
+
     fn install(&self, gossip: &Path, _options: &Options) -> Result<Vec<Change>> {
         let codex = program().context("codex is not installed")?;
         let path = hooks_path()?;
@@ -106,7 +111,10 @@ impl Adapter for Codex {
                 contents: command_hooks::render(&settings)?,
                 why: "add hooks",
             },
-            Change::Note("Codex will ask you to review and trust the new hooks.".into()),
+            Change::Note(
+                "Codex ignores the new hooks until you trust them: run `codex` and type /hooks."
+                    .into(),
+            ),
         ])
     }
 

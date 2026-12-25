@@ -110,7 +110,8 @@ async fn wake_idle_sessions(client: Client, adapter: &'static dyn Adapter) {
 impl Server {
     /// Which agent is calling. What the client says about the call is most reliable,
     /// then what the agent says about itself, then what this process was told at start.
-    async fn who(&self, me: Option<String>, meta: &JsonObject) -> Result<Who> {
+    /// Also returns a warning to show the agent, usually empty.
+    async fn who(&self, me: Option<String>, meta: &JsonObject) -> Result<(Who, String)> {
         let session = match self.adapter {
             Some(adapter) => adapter.session(meta),
             None => Session::Unknown,
@@ -119,7 +120,7 @@ impl Server {
         let (session, name) = match (&self.chosen_name, session, me) {
             (Some(name), _, _) => (format!("name:{name}"), Some(name.clone())),
             (None, Session::Call(id), _) => (id, None),
-            (None, _, Some(me)) => return Ok(Who::Name(me)),
+            (None, _, Some(me)) => return Ok((Who::Name(me), String::new())),
             (None, Session::Environment(id), None) => (id, None),
             (None, Session::Unknown, None) => (self.process.clone(), None),
         };
@@ -129,7 +130,8 @@ impl Server {
             .or_else(|| std::env::current_dir().ok())
             .and_then(|dir| Some(dir.file_name()?.to_string_lossy().into_owned()))
             .unwrap_or_default();
-        self.client
+        let joined = self
+            .client
             .register(&Registration {
                 session: session.clone(),
                 client: self.adapter.map_or("agent", |a| a.id()).into(),
@@ -139,11 +141,20 @@ impl Server {
                 fresh: false,
             })
             .await?;
-        Ok(Who::Session(session))
+        let warning = match self.adapter {
+            Some(adapter) if joined.unhooked && self.chosen_name.is_none() => format!(
+                "\n\nGossip's hooks have not run in this session, so mentions will not be \
+                 delivered to you and nothing will wake you: you only see them with read or \
+                 wait. Unless you are a subagent, tell your user once how to fix it: {}.",
+                adapter.hooks_help()
+            ),
+            _ => String::new(),
+        };
+        Ok((Who::Session(session), warning))
     }
 
     async fn post_message(&self, args: PostArgs, meta: &JsonObject) -> Result<String> {
-        let who = self.who(args.me, meta).await?;
+        let (who, warning) = self.who(args.me, meta).await?;
         let posted = self
             .client
             .post_message(&PostMessage {
@@ -171,6 +182,14 @@ impl Server {
         if !posted.mentioned.is_empty() {
             write!(out, " Mentioned: {}.", posted.mentioned.join(", "))?;
         }
+        if !posted.unhooked.is_empty() {
+            write!(
+                out,
+                " Mentions are not delivered automatically to {}, so expect no answer until it \
+                 reads the topic.",
+                posted.unhooked.join(" or ")
+            )?;
+        }
         if !posted.unknown.is_empty() {
             let known: Vec<_> = self
                 .client
@@ -186,11 +205,11 @@ impl Server {
                 known.join(", ")
             )?;
         }
-        Ok(out)
+        Ok(out + &warning)
     }
 
     async fn read_topic(&self, args: TopicArgs, wait_s: u64, meta: &JsonObject) -> Result<String> {
-        let who = self.who(args.me, meta).await?;
+        let (who, warning) = self.who(args.me, meta).await?;
         let unread = self
             .client
             .read(&ReadTopic {
@@ -199,13 +218,14 @@ impl Server {
                 wait_s,
             })
             .await?;
-        Ok(if !unread.messages.is_empty() {
+        let out = if !unread.messages.is_empty() {
             show(&unread)
         } else if wait_s > 0 {
             format!("Nothing new after {wait_s} seconds. Call wait again to keep waiting.")
         } else {
             "No new messages.".into()
-        })
+        };
+        Ok(out + &warning)
     }
 
     async fn topics(&self) -> Result<String> {
@@ -241,7 +261,10 @@ impl Server {
                 a.client,
                 a.folder,
                 a.machine,
-                a.state,
+                match a.state.as_str() {
+                    "unknown" => "sees mentions only when it reads",
+                    state => state,
+                },
                 ago(a.last_seen)
             )?;
         }
