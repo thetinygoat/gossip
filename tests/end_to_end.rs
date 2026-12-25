@@ -454,8 +454,16 @@ fn the_hub_logs_posts_as_json_without_their_text() {
     let empty = mcp.call("post", json!({ "topic": "api", "message": "" }), meta);
     assert_eq!(empty["isError"], true);
 
-    let log = std::fs::read_to_string(hub.home.path().join("hub.log")).unwrap();
-    assert!(!log.contains("secret"), "{log}");
+    // The hub answers first and logs in its own time.
+    let start = Instant::now();
+    let log = loop {
+        let log = std::fs::read_to_string(hub.home.path().join("hub.log")).unwrap();
+        if log.lines().count() >= 3 || start.elapsed() > Duration::from_secs(5) {
+            break log;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(!log.contains("secret") && !log.contains("ghost"), "{log}");
     let mut lines: Vec<Value> = log
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
@@ -473,7 +481,7 @@ fn the_hub_logs_posts_as_json_without_their_text() {
     }
     let author = lines[0]["author"].clone();
     assert!(author.as_str().unwrap().ends_with("-codex"));
-    let posted = |id: u64, unknown: Value, chars: u64| {
+    let posted = |id: u64, unknown: u64, chars: u64| {
         json!({
             "level": "info", "event": "message_posted", "id": id, "topic": "api",
             "author": author, "mentioned": [], "unknown": unknown, "chars": chars,
@@ -482,14 +490,33 @@ fn the_hub_logs_posts_as_json_without_their_text() {
     let created = json!({
         "level": "info", "event": "topic_created", "topic": "api", "author": author,
     });
-    assert_eq!(
-        lines,
-        [
-            created,
-            posted(1, json!(["ghost"]), 23),
-            posted(2, json!([]), 1)
-        ]
-    );
+    assert_eq!(lines, [created, posted(1, 1, 23), posted(2, 0, 1)]);
+}
+
+#[test]
+fn the_hub_works_while_nobody_reads_its_logs() {
+    let home = tempfile::tempdir().unwrap();
+    let mut process = gossip(home.path())
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(process.stderr.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let url = line.split([' ', ',']).find(|w| w.starts_with("http"));
+    let url = url.unwrap().to_string();
+    // Keeps the pipe open without reading it.
+    let _unread = process.stdout.take();
+    let hub = Hub { process, home, url };
+    let mut mcp = hub.mcp("codex");
+    // A pipe holds 64 KB, and each of these logs over 150 bytes.
+    for n in 0..700 {
+        let message = json!({ "topic": "t", "message": format!("message {n}") });
+        mcp.text("post", message, json!({ "threadId": "x" }));
+    }
 }
 
 #[test]

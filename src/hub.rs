@@ -15,7 +15,8 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -118,15 +119,27 @@ pub struct ErrorBody {
     pub error: String,
 }
 
-/// Writes one line of JSON to stdout. Never log the text of a message: it can be private,
-/// and logs get copied around.
+/// Prints one line of JSON to stdout. Never log the text of a message, not even a word of
+/// it: it can be private, and logs get copied around.
+///
+/// A thread of its own does the writing, so that requests never wait for whoever reads
+/// the logs. If the reader falls too far behind, lines are dropped.
 fn log(level: &str, event: &str, fields: Value) {
+    static LINES: LazyLock<SyncSender<String>> = LazyLock::new(|| {
+        let (sender, lines) = sync_channel::<String>(1_000);
+        std::thread::spawn(move || {
+            for line in lines {
+                // The hub must carry on even if nobody is reading its output any more.
+                let _ = std::io::stdout().write_all(line.as_bytes());
+            }
+        });
+        sender
+    });
     let mut line = json!({ "time": now(), "level": level, "event": event });
     if let (Some(line), Value::Object(fields)) = (line.as_object_mut(), fields) {
         line.extend(fields);
     }
-    // The hub must carry on even if nobody is reading its output any more.
-    let _ = std::io::stdout().write_all(format!("{line}\n").as_bytes());
+    let _ = LINES.try_send(format!("{line}\n"));
 }
 
 struct Failure(anyhow::Error);
@@ -359,7 +372,7 @@ async fn post_message(State(hub): App, Json(p): Json<PostMessage>) -> Reply<Post
             "topic": posted.topic,
             "author": posted.author,
             "mentioned": posted.mentioned,
-            "unknown": posted.unknown,
+            "unknown": posted.unknown.len(),
             "chars": p.message.trim().chars().count(),
         }),
     );

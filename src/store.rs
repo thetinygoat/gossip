@@ -409,6 +409,8 @@ impl Store {
     pub fn post(&mut self, who: &Who, topic: &str, text: &str, now: i64) -> Result<Posted> {
         let author = self.agent(who, now)?;
         let topic = topic_name(topic)?;
+        // SQLite takes a NUL for the end of the text when it measures or searches it.
+        let text = text.replace('\0', "");
         let text = text.trim();
         if text.is_empty() {
             bail!("the message is empty");
@@ -983,11 +985,17 @@ mod tests {
             "@my-site-codex {}",
             "é".repeat(crate::text::DELIVERED_CHARS)
         );
-        for (text, confirmed) in [(long.as_str(), true), ("@my-site-codex hi", false)] {
+        let with_nul = long.replacen(' ', " \0", 1);
+        for (sent, confirmed) in [
+            (long.as_str(), true),
+            (with_nul.as_str(), true),
+            ("@my-site-codex hi", false),
+        ] {
+            let text = sent.replace('\0', "");
             let mut s = store();
             join(&mut s, "a", "claude", T0);
             join(&mut s, "b", "codex", T0);
-            let id = s.post(&by("a"), "t", text, T0).unwrap().id;
+            let id = s.post(&by("a"), "t", sent, T0).unwrap().id;
             s.claim("b", Mode::Turn, None, None, T0).unwrap();
             if confirmed {
                 s.ack("b", &[id], T0).unwrap();
