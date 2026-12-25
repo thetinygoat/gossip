@@ -4,7 +4,6 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
-use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -377,9 +376,8 @@ fn an_idle_codex_session_is_woken_by_command() {
     assert!(added(&late).contains("nothing to do"), "{late}");
 }
 
-/// A hub that fails requests to one path. Also returns the requests it gets.
-fn broken_hub(broken: &'static str) -> (String, Receiver<String>) {
-    let (sender, requests) = channel();
+/// A hub that fails requests to one path.
+fn broken_hub(broken: &'static str) -> String {
     use std::io::Read;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -398,9 +396,7 @@ fn broken_hub(broken: &'static str) -> (String, Receiver<String>) {
                     length = n.trim().parse().unwrap();
                 }
             }
-            let mut body = vec![0; length];
-            stream.read_exact(&mut body).unwrap();
-            let _ = sender.send(path.clone() + &String::from_utf8(body).unwrap());
+            stream.read_exact(&mut vec![0; length]).unwrap();
             let (status, body) = if path.contains(broken) {
                 ("500 Internal Server Error", r#"{"error":"broken"}"#)
             } else if path.contains("/v1/register") {
@@ -417,15 +413,14 @@ fn broken_hub(broken: &'static str) -> (String, Receiver<String>) {
                 .unwrap();
         }
     });
-    (url, requests)
+    url
 }
 
-fn hook_on_broken_hub(broken: &'static str, payload: Value) -> (String, Vec<String>) {
+fn hook_on_broken_hub(broken: &'static str, payload: Value) -> String {
     let home = tempfile::tempdir().unwrap();
-    let (url, requests) = broken_hub(broken);
     let mut child = gossip(home.path())
         .args(["hook", "codex"])
-        .env("GOSSIP_URL", url)
+        .env("GOSSIP_URL", broken_hub(broken))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -437,8 +432,7 @@ fn hook_on_broken_hub(broken: &'static str, payload: Value) -> (String, Vec<Stri
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("broken"));
-    let said = String::from_utf8(out.stdout).unwrap();
-    (said, requests.try_iter().collect())
+    String::from_utf8(out.stdout).unwrap()
 }
 
 #[test]
@@ -449,22 +443,10 @@ fn a_notice_does_not_claim_to_be_done_when_the_hub_failed() {
             "hook_event_name": "UserPromptSubmit",
             "prompt": gossip::text::NUDGE,
         });
-        let (said, _) = hook_on_broken_hub(broken, payload);
+        let said = hook_on_broken_hub(broken, payload);
         assert!(said.contains("could not be fetched"), "{broken}: {said}");
         assert_eq!(said.lines().count(), 1, "{broken}: {said}");
     }
-}
-
-#[test]
-fn a_stop_whose_answer_was_lost_is_reported_as_idle() {
-    let payload = json!({ "session_id": "x1", "hook_event_name": "Stop" });
-    let (said, requests) = hook_on_broken_hub("/v1/inbox", payload);
-    assert_eq!(said, "");
-    let last = requests.last().unwrap();
-    assert!(
-        last.contains("/v1/event") && last.contains("idle"),
-        "{requests:?}"
-    );
 }
 
 #[test]

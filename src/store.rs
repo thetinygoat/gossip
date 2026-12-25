@@ -28,6 +28,9 @@ const UNHOOKED: &str = "unknown";
 /// The state of a session that just opened. Its user is about to send a prompt, which
 /// delivers whatever is waiting; Codex even reports both at the same moment.
 const OPENED: &str = "opened";
+/// The state of a session that was just handed a mention to wake it, until it confirms.
+/// If it never does, the wake-up failed and the session is still idle.
+const WAKING: &str = "waking";
 /// After this long unseen, an agent's name can be given to another session.
 const NAME_KEPT_MS: i64 = 7 * 24 * HOUR_MS;
 /// `list_agents` shows agents seen within this time.
@@ -643,7 +646,8 @@ impl Store {
         max_idle_ms: Option<i64>,
         now: i64,
     ) -> Result<Claim> {
-        let agent = self.agent(&Who::Session(session.into()), now)?;
+        let mut agent = self.agent(&Who::Session(session.into()), now)?;
+        self.settle(&mut agent, now)?;
         if mode == Mode::Wake && (agent.state == "closed" || agent.waiter.as_deref() != waiter) {
             return Ok(Claim::Ended);
         }
@@ -664,11 +668,11 @@ impl Store {
             Mode::Stop if !deliver => {
                 self.set_state(agent.id, "idle")?;
                 // Whatever woke it is over, so mentions still waiting may wake it again. Not
-                // those just handed over but unconfirmed, or a failing hook wakes it forever.
+                // those handed over but never confirmed, or a failing hook wakes it forever.
                 self.db.execute(
                     "UPDATE mentions SET nudged = 0
-                     WHERE agent_id = ?1 AND delivered_at IS NULL AND leased_until <= ?2",
-                    params![agent.id, now],
+                     WHERE agent_id = ?1 AND delivered_at IS NULL AND leased_until = 0",
+                    [agent.id],
                 )?;
             }
             _ => {}
@@ -678,7 +682,7 @@ impl Store {
         }
         if wakes {
             self.record_wake(agent.id, now)?;
-            self.set_state(agent.id, "working")?;
+            self.set_state(agent.id, WAKING)?;
         }
         for m in &mentions {
             self.db.execute(
@@ -699,6 +703,26 @@ impl Store {
                 params![agent.id, id, now],
             )?;
         }
+        // Unless it was stopped, closed or prompted in the meantime.
+        self.db.execute(
+            "UPDATE agents SET state = 'working' WHERE id = ?1 AND state = ?2",
+            params![agent.id, WAKING],
+        )?;
+        Ok(())
+    }
+
+    /// Decides what "waking" means by now: on its way while a mention is out for delivery,
+    /// and idle after that.
+    fn settle(&self, agent: &mut AgentRow, now: i64) -> Result<()> {
+        if agent.state == WAKING {
+            let on_its_way: bool = self.db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM mentions WHERE agent_id = ?1
+                                AND delivered_at IS NULL AND leased_until > ?2)",
+                params![agent.id, now],
+                |r| r.get(0),
+            )?;
+            agent.state = if on_its_way { "working" } else { "idle" }.into();
+        }
         Ok(())
     }
 
@@ -709,7 +733,7 @@ impl Store {
         let sessions: Vec<String> = {
             let mut query = self.db.prepare(
                 "SELECT DISTINCT a.session FROM agents a JOIN mentions n ON n.agent_id = a.id
-                 WHERE a.client = ?1 AND a.machine = ?2 AND a.state = 'idle'
+                 WHERE a.client = ?1 AND a.machine = ?2 AND a.state IN ('idle', 'waking')
                    AND n.delivered_at IS NULL AND n.nudged < ?5 AND n.leased_until <= ?3
                    AND NOT (
                      EXISTS (SELECT 1 FROM mentions WHERE agent_id = a.id
@@ -724,10 +748,11 @@ impl Store {
         };
         let mut woken = vec![];
         for session in sessions {
-            let Some(agent) = self.find(&Who::Session(session.clone()))? else {
+            let Some(mut agent) = self.find(&Who::Session(session.clone()))? else {
                 continue;
             };
-            if !self.may_wake(&agent, now)? {
+            self.settle(&mut agent, now)?;
+            if agent.state != "idle" || !self.may_wake(&agent, now)? {
                 continue;
             }
             self.record_wake(agent.id, now)?;
@@ -1271,6 +1296,59 @@ mod tests {
             }
         }
         assert_eq!(woken, MAX_NUDGES);
+    }
+
+    #[test]
+    fn repeated_deliveries_that_are_never_confirmed_come_to_an_end() {
+        let (mut s, _) = mentioned();
+        // Each turn outlasts the lease, so every stop hands the mention over again.
+        let turn = LEASE_MS + 1_000;
+        let mut woken_late = 0;
+        let mut busy = false;
+        for n in 0..1_000 {
+            let now = T0 + 1 + n * turn;
+            if !busy && !s.nudges("codex", "mac", now).unwrap().is_empty() {
+                busy = true;
+                woken_late += i32::from(now > T0 + 3 * HOUR_MS);
+                s.claim("b", Mode::Turn, None, None, now).unwrap();
+            } else if busy {
+                let stop = s.claim("b", Mode::Stop, None, None, now).unwrap();
+                busy = stop != Claim::Nothing;
+            }
+        }
+        assert_eq!((woken_late, busy), (0, false));
+    }
+
+    #[test]
+    fn a_wake_up_that_never_arrived_leaves_the_agent_idle() {
+        let (mut s, id) = mentioned();
+        s.event("b", Event::Prompt, T0).unwrap();
+        let claim = s.claim("b", Mode::Stop, None, None, T0).unwrap();
+        assert_eq!(ids(claim), [id]);
+        // The answer may still be on its way, and then it is not.
+        assert!(s.nudges("codex", "mac", T0 + 1).unwrap().is_empty());
+        let later = T0 + LEASE_MS;
+        assert_eq!(s.nudges("codex", "mac", later).unwrap(), ["b"]);
+    }
+
+    #[test]
+    fn confirming_a_wake_up_does_not_undo_what_happened_since() {
+        for (event, state) in [
+            (None, "working"),
+            (Some(Event::Interrupted), "interrupted"),
+            (Some(Event::Closed), "closed"),
+            (Some(Event::Idle), "idle"),
+        ] {
+            let (mut s, id) = mentioned();
+            s.claim("b", Mode::Stop, None, None, T0).unwrap();
+            if let Some(event) = event {
+                s.event("b", event, T0).unwrap();
+            }
+            s.ack("b", &[id], T0).unwrap();
+            let agents = s.agents(T0).unwrap();
+            let b = agents.iter().find(|a| a.client == "codex").unwrap();
+            assert_eq!(b.state, state);
+        }
     }
 
     #[test]

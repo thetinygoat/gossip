@@ -123,17 +123,10 @@ async fn handle(client: &Client, client_id: &str, payload: &Payload) -> Result<(
         }
         "Stop" => {
             let block = |text: &str| json!({ "decision": "block", "reason": text });
-            let mut lost = false;
-            let result = deliver(client, session, Mode::Stop, |found| {
-                lost = found.is_err();
+            deliver(client, session, Mode::Stop, |found| {
                 found.ok().flatten().map(block)
             })
-            .await;
-            if lost {
-                // The hub may think it kept the session going, but it is stopping.
-                client.event(session, Event::Idle).await?;
-            }
-            result
+            .await
         }
         "Interrupt" => client.event(session, Event::Interrupted).await,
         "SessionEnd" => client.event(session, Event::Closed).await,
