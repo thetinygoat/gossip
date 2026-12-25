@@ -126,7 +126,8 @@ async fn serve(listen: SocketAddr, db: Option<PathBuf>, wakes_per_hour: u32) -> 
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("cannot listen on {listen}"))?;
-    println!(
+    // Stdout is for the logs, which are JSON.
+    eprintln!(
         "Gossip hub on http://{}, messages in {}",
         listener.local_addr()?,
         db.display()

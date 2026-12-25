@@ -13,6 +13,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
@@ -113,6 +115,17 @@ pub struct ErrorBody {
     pub error: String,
 }
 
+/// Writes one line of JSON to stdout. Never log the text of a message: it can be private,
+/// and logs get copied around.
+fn log(level: &str, event: &str, fields: Value) {
+    let mut line = json!({ "time": now(), "level": level, "event": event });
+    if let (Some(line), Value::Object(fields)) = (line.as_object_mut(), fields) {
+        line.extend(fields);
+    }
+    // The hub must carry on even if nobody is reading its output any more.
+    let _ = std::io::stdout().write_all(format!("{line}\n").as_bytes());
+}
+
 struct Failure(anyhow::Error);
 
 impl<E: Into<anyhow::Error>> From<E> for Failure {
@@ -125,7 +138,11 @@ impl IntoResponse for Failure {
     fn into_response(self) -> Response {
         // Rules the caller broke are plain messages; anything else is the hub's fault.
         if self.0.downcast_ref::<rusqlite::Error>().is_some() {
-            eprintln!("gossip: {:#}", self.0);
+            log(
+                "error",
+                "storage_failed",
+                json!({ "error": format!("{:#}", self.0) }),
+            );
             return fail(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "the hub's storage failed",
@@ -322,6 +339,25 @@ async fn agents(State(hub): App) -> Reply<Vec<Agent>> {
 async fn post_message(State(hub): App, Json(p): Json<PostMessage>) -> Reply<Posted> {
     let posted = hub.with(|s, now| s.post(&p.who, &p.topic, &p.message, now))?;
     hub.notify();
+    if posted.new_topic {
+        log(
+            "info",
+            "topic_created",
+            json!({ "topic": posted.topic, "author": posted.author }),
+        );
+    }
+    log(
+        "info",
+        "message_posted",
+        json!({
+            "id": posted.id,
+            "topic": posted.topic,
+            "author": posted.author,
+            "mentioned": posted.mentioned,
+            "unknown": posted.unknown,
+            "chars": p.message.trim().chars().count(),
+        }),
+    );
     Ok(Json(posted))
 }
 

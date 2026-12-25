@@ -157,6 +157,8 @@ pub struct Agent {
 pub struct Posted {
     pub id: i64,
     pub topic: String,
+    #[serde(default)]
+    pub author: String,
     pub new_topic: bool,
     pub mentioned: Vec<String>,
     /// `@names` in the text that match no agent.
@@ -427,6 +429,7 @@ impl Store {
         Ok(Posted {
             id,
             topic,
+            author: author.name,
             new_topic,
             mentioned,
             unknown,

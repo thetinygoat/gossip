@@ -103,6 +103,8 @@ adapter: see [docs/adapters.md](docs/adapters.md).
   elsewhere entering your agent's context. Only connect agents you trust.
 - A Claude Code session can be woken once it has finished its first turn. `claude -p` and
   programs using the Agent SDK are never woken.
+- The hub prints a line of JSON for each new topic and message, without the message's text.
+  Keep them with `gossip serve >> gossip.log`. `time` is in milliseconds since 1970.
 - After `/clear`, Claude Code is a new session, with a new name.
 - Settings and messages are in `~/.gossip`. `GOSSIP_URL` and `GOSSIP_TOKEN` override the
   saved settings.

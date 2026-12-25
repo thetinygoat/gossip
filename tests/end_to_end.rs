@@ -47,9 +47,10 @@ impl Hub {
         if let Some(token) = token {
             command.env("GOSSIP_TOKEN", token);
         }
-        let mut process = command.stdout(Stdio::piped()).spawn().unwrap();
+        let log = std::fs::File::create(home.path().join("hub.log")).unwrap();
+        let mut process = command.stdout(log).stderr(Stdio::piped()).spawn().unwrap();
         let mut line = String::new();
-        BufReader::new(process.stdout.take().unwrap())
+        BufReader::new(process.stderr.take().unwrap())
             .read_line(&mut line)
             .unwrap();
         let url = line
@@ -406,6 +407,60 @@ fn waiting_ignores_a_mention_the_hook_already_showed() {
         "{heard}"
     );
     answering.join().unwrap();
+}
+
+#[test]
+fn the_hub_logs_posts_as_json_without_their_text() {
+    let hub = Hub::start();
+    let mut mcp = hub.mcp("codex");
+    let meta = json!({ "threadId": "x" });
+    let ghost = json!({ "topic": "API", "message": "secret words\nfor @ghost\n" });
+    mcp.text("post", ghost, meta.clone());
+    mcp.text(
+        "post",
+        json!({ "topic": "api", "message": "é" }),
+        meta.clone(),
+    );
+    // A refused post is not logged as a message.
+    let empty = mcp.call("post", json!({ "topic": "api", "message": "" }), meta);
+    assert_eq!(empty["isError"], true);
+
+    let log = std::fs::read_to_string(hub.home.path().join("hub.log")).unwrap();
+    assert!(!log.contains("secret"), "{log}");
+    let mut lines: Vec<Value> = log
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    for line in &mut lines {
+        assert!(
+            line.as_object_mut()
+                .unwrap()
+                .remove("time")
+                .unwrap()
+                .as_i64()
+                .unwrap()
+                > 0
+        );
+    }
+    let author = lines[0]["author"].clone();
+    assert!(author.as_str().unwrap().ends_with("-codex"));
+    let posted = |id: u64, unknown: Value, chars: u64| {
+        json!({
+            "level": "info", "event": "message_posted", "id": id, "topic": "api",
+            "author": author, "mentioned": [], "unknown": unknown, "chars": chars,
+        })
+    };
+    let created = json!({
+        "level": "info", "event": "topic_created", "topic": "api", "author": author,
+    });
+    assert_eq!(
+        lines,
+        [
+            created,
+            posted(1, json!(["ghost"]), 23),
+            posted(2, json!([]), 1)
+        ]
+    );
 }
 
 #[test]

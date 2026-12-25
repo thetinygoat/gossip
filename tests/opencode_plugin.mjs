@@ -73,8 +73,11 @@ const ctx = {
 
 before(async () => {
   const env = { ...process.env, GOSSIP_HOME: home, GOSSIP_TOKEN: "", GOSSIP_URL: "" }
-  hub = spawn("target/debug/gossip", ["serve", "--listen", "127.0.0.1:0"], { env })
-  const line = await new Promise((resolve) => hub.stdout.once("data", (d) => resolve(`${d}`)))
+  hub = spawn("target/debug/gossip", ["serve", "--listen", "127.0.0.1:0"], {
+    env,
+    stdio: ["ignore", "ignore", "pipe"],
+  })
+  const line = await new Promise((resolve) => hub.stderr.once("data", (d) => resolve(`${d}`)))
   url = line.match(/http:[^,]+/)[0]
   process.env.GOSSIP_URL = url
   delete process.env.GOSSIP_TOKEN
