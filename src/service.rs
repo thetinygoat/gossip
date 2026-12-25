@@ -3,7 +3,7 @@
 
 use crate::client::Client;
 use crate::config::{self, Config};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -65,7 +65,8 @@ impl Manager {
                 // For a moment after stopping, launchd refuses to start the agent again.
                 retry(Duration::from_secs(5), || {
                     run("launchctl", &["bootstrap", &domain()?, &file])
-                })?;
+                })
+                .context("launchd refused. You need to be logged in at the Mac's own screen")?;
             }
         }
         Ok(())
@@ -74,7 +75,12 @@ impl Manager {
     /// Fails if it is not running, which is usually fine.
     fn stop(&self) -> Result<()> {
         match self {
-            Self::Systemd => run("systemctl", &["--user", "stop", UNIT])?,
+            Self::Systemd => {
+                let stopped = run("systemctl", &["--user", "stop", UNIT]);
+                // A failed one made by systemd-run would stay in the way.
+                let _ = run("systemctl", &["--user", "reset-failed", UNIT]);
+                stopped?
+            }
             Self::Launchd => run("launchctl", &["bootout", &format!("{}/{LABEL}", domain()?)])?,
         };
         Ok(())
@@ -84,91 +90,105 @@ impl Manager {
 pub async fn install(serve: Serve) -> Result<()> {
     let manager = Manager::here()?;
     let file = manager.file()?;
-    let dir = config::dir()?;
+    let dir = std::path::absolute(config::dir()?)?;
     config::create_private_dir(&dir)?;
+    let settings = dir.join("config.json");
 
     // The service does not see this terminal's environment, so it needs the password saved.
     let mut saved = Config::saved()?;
     let given = Config::load()?.token;
-    let open = !serve.listen.ip().is_loopback();
-    let created = open && given.is_none();
-    let token = match given {
-        None if open => Some(new_token()?),
-        given => given,
-    };
-    if saved.token != token {
-        saved.token = token;
-        saved.save()?;
-    }
-
-    let _ = manager.stop();
-    if retry(Duration::from_secs(3), || port_is_free(serve.listen)).is_err() {
+    if saved.token.is_some() && saved.token != given {
         bail!(
-            "{} is already in use. If `gossip serve` is running, stop it first",
-            serve.listen
+            "GOSSIP_TOKEN is not the password saved in {}. Unset it to keep the saved one, \
+             or change the one in the file",
+            settings.display()
         );
     }
+    let open = !serve.listen.ip().is_loopback();
+    let created = open && given.is_none();
+    let token = if created { Some(new_token()?) } else { given };
+    let save = saved.token != token;
+    saved.token = token;
 
-    let gossip = std::env::current_exe().context("cannot tell where gossip is installed")?;
-    let mut command = vec![
-        gossip.to_string_lossy().into_owned(),
-        "serve".into(),
-        "--listen".into(),
+    let mut options = vec![
+        "--listen".to_string(),
         serve.listen.to_string(),
         "--wakes-per-hour".into(),
         serve.wakes_per_hour.to_string(),
     ];
     if let Some(db) = &serve.db {
-        command.push("--db".into());
-        command.push(std::path::absolute(db)?.to_string_lossy().into_owned());
+        options.push("--db".into());
+        options.push(std::path::absolute(db)?.to_string_lossy().into_owned());
     }
-    let home = std::path::absolute(&dir)?;
+    let gossip = std::env::current_exe().context("cannot tell where gossip is installed")?;
+    let mut command = vec![gossip.to_string_lossy().into_owned(), "serve".into()];
+    command.extend(options.iter().cloned());
     let contents = match manager {
-        Manager::Systemd => unit(&command, &home),
-        Manager::Launchd => plist(&command, &home),
+        Manager::Systemd => unit(&command, &dir),
+        Manager::Launchd => plist(&command, &dir),
     };
-    std::fs::create_dir_all(file.parent().context("no folder for the service")?)
-        .and_then(|()| std::fs::write(&file, contents))
-        .with_context(|| format!("cannot write {}", file.display()))?;
-    manager.start(&file)?;
-
     let logs = match manager {
         Manager::Systemd => "journalctl --user -u gossip -f".to_string(),
-        Manager::Launchd => format!("tail -f '{}'", home.join("hub.log").display()),
+        Manager::Launchd => format!("tail -f '{}'", dir.join("hub.log").display()),
     };
     let url = format!("http://{}", reachable(serve.listen));
-    let hub = Client::new(
-        &Config {
-            url: Some(url.clone()),
-            token: saved.token,
-        },
-        Duration::from_secs(1),
-    )?;
-    let started = Instant::now();
-    while let Err(e) = hub.topics().await {
-        if started.elapsed() > Duration::from_secs(10) {
-            bail!("the service was installed, but the hub does not answer: {e}\nSee: {logs}");
+
+    let previous = std::fs::read(&file).ok();
+    let _ = manager.stop();
+    let started = async {
+        retry(Duration::from_secs(3), || port_is_free(serve.listen)).map_err(|e| {
+            match e.kind() {
+                std::io::ErrorKind::AddrInUse => anyhow!(
+                    "{} is already in use. If `gossip serve` is running, stop it first",
+                    serve.listen
+                ),
+                _ => anyhow!("cannot listen on {}: {e}", serve.listen),
+            }
+        })?;
+        if save {
+            saved.save()?;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        write(&file, contents.as_bytes())?;
+        manager.start(&file)?;
+        wait_for_hub(&url, saved.token.clone())
+            .await
+            .with_context(|| format!("the hub did not start. Its logs: {logs}"))
+    };
+    if let Err(e) = started.await {
+        // Leave things as they were.
+        let _ = manager.stop();
+        let Some(previous) = previous else {
+            let _ = manager.delete(&file);
+            return Err(e);
+        };
+        return Err(
+            match write(&file, &previous).and_then(|()| manager.start(&file)) {
+                Ok(()) => e.context("nothing was changed, and the hub runs as before"),
+                Err(again) => e.context(format!("the hub is now stopped ({again:#})")),
+            },
+        );
     }
 
     println!("The Gossip hub is running in the background on {url}");
     println!("  Service: {}", file.display());
     println!("  Logs:    {logs}");
-    println!("  After updating gossip, run this command again to restart it.");
+    println!("\nAfter updating gossip, restart the hub with:");
+    println!("  gossip service install {}", shell_words(&options));
     if open {
-        let saved = home.join("config.json");
         println!(
-            "\n{} in {}.\nOn every other computer, with the same password:\n  \
+            "\n{} in {}.\nOn every other computer, use the same password:\n  \
              GOSSIP_TOKEN=... gossip setup --url http://this-computer:{}",
             if created {
                 "Created a password and saved it"
             } else {
                 "The password is"
             },
-            saved.display(),
+            settings.display(),
             serve.listen.port()
         );
+    }
+    if save {
+        println!("Agents already open on this computer need a restart to use the password.");
     }
     match manager {
         Manager::Systemd if !lingers() => println!(
@@ -181,6 +201,42 @@ pub async fn install(serve: Serve) -> Result<()> {
     Ok(())
 }
 
+async fn wait_for_hub(url: &str, token: Option<String>) -> Result<()> {
+    let config = Config {
+        url: Some(url.into()),
+        token,
+    };
+    let hub = Client::new(&config, Duration::from_secs(1))?;
+    let started = Instant::now();
+    while let Err(e) = hub.topics().await {
+        if started.elapsed() > Duration::from_secs(10) {
+            return Err(e);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Ok(())
+}
+
+fn write(file: &Path, contents: &[u8]) -> Result<()> {
+    std::fs::create_dir_all(file.parent().context("no folder for the service")?)
+        .and_then(|()| std::fs::write(file, contents))
+        .with_context(|| format!("cannot write {}", file.display()))
+}
+
+/// Words as they can be typed in a shell.
+fn shell_words(words: &[String]) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:".contains(c);
+    let words = words.iter().map(|word| {
+        // Such as [::]:7717, which some shells take for a pattern.
+        if word.chars().all(plain) {
+            word.clone()
+        } else {
+            format!("'{}'", word.replace('\'', r"'\''"))
+        }
+    });
+    words.collect::<Vec<_>>().join(" ")
+}
+
 pub fn remove() -> Result<()> {
     let manager = Manager::here()?;
     let file = manager.file()?;
@@ -188,19 +244,13 @@ pub fn remove() -> Result<()> {
         println!("The Gossip service is not installed.");
         return Ok(());
     }
-    if let Manager::Systemd = manager {
-        run("systemctl", &["--user", "disable", UNIT])?;
-    }
     // Already stopped is fine, but do not claim to have stopped a hub that still runs.
     if let Err(e) = manager.stop()
         && manager.is_running()
     {
         return Err(e);
     }
-    std::fs::remove_file(&file).with_context(|| format!("cannot delete {}", file.display()))?;
-    if let Manager::Systemd = manager {
-        run("systemctl", &["--user", "daemon-reload"])?;
-    }
+    manager.delete(&file)?;
     println!(
         "Stopped and removed the Gossip service. Messages and settings are still in {}.",
         config::dir()?.display()
@@ -209,6 +259,18 @@ pub fn remove() -> Result<()> {
 }
 
 impl Manager {
+    /// Removes a stopped service.
+    fn delete(&self, file: &Path) -> Result<()> {
+        if let Self::Systemd = self {
+            run("systemctl", &["--user", "disable", UNIT])?;
+        }
+        std::fs::remove_file(file).with_context(|| format!("cannot delete {}", file.display()))?;
+        if let Self::Systemd = self {
+            run("systemctl", &["--user", "daemon-reload"])?;
+        }
+        Ok(())
+    }
+
     fn is_running(&self) -> bool {
         match self {
             Self::Systemd => run("systemctl", &["--user", "is-active", UNIT]).is_ok(),
@@ -290,14 +352,18 @@ fn reachable(mut address: SocketAddr) -> SocketAddr {
 }
 
 fn unit(command: &[String], home: &Path) -> String {
-    // `%` and, in commands, `$` have a meaning in unit files.
+    // `%` has a meaning in unit files, and so has `$` in the arguments of a command.
     let quote = |s: &str| {
         let s = s.replace('\\', "\\\\").replace('"', "\\\"");
         format!("\"{}\"", s.replace('%', "%%"))
     };
     let command: Vec<_> = command
         .iter()
-        .map(|word| quote(word).replace('$', "$$"))
+        .enumerate()
+        .map(|(n, word)| match n {
+            0 => quote(word),
+            _ => quote(word).replace('$', "$$"),
+        })
         .collect();
     format!(
         "# Written by `gossip service install`.\n\
@@ -367,13 +433,13 @@ mod tests {
 
     #[test]
     fn odd_paths_survive_both_formats() {
-        let command = ["/a b/100%/$x/\"q\"/gossip".to_string(), "serve".into()];
+        let command = ["/a b/5%/$x/gossip", "--db", "/100%/$x/\"q\".db"].map(String::from);
         let home = Path::new("/h/<R&D> 5%/$y");
         let unit = unit(&command, home);
-        assert!(unit.contains(r#"ExecStart="/a b/100%%/$$x/\"q\"/gossip" "serve""#));
+        assert!(unit.contains(r#"ExecStart="/a b/5%%/$x/gossip" "--db" "/100%%/$$x/\"q\".db""#));
         assert!(unit.contains(r#"Environment="GOSSIP_HOME=/h/<R&D> 5%%/$y""#));
         let plist = plist(&command, home);
-        assert!(plist.contains("<string>/a b/100%/$x/\"q\"/gossip</string>"));
+        assert!(plist.contains("<string>/a b/5%/$x/gossip</string>"));
         assert!(plist.contains("<string>/h/&lt;R&amp;D&gt; 5%/$y/hub.log</string>"));
     }
 
@@ -383,6 +449,13 @@ mod tests {
         assert_eq!(check("0.0.0.0:7717"), "127.0.0.1:7717");
         assert_eq!(check("[::]:7717"), "[::1]:7717");
         assert_eq!(check("192.168.1.5:80"), "192.168.1.5:80");
+    }
+
+    #[test]
+    fn options_can_be_typed_again() {
+        let words = ["--listen", "[::]:7717", "--db", "/it's here/x.db"].map(String::from);
+        let typed = shell_words(&words);
+        assert_eq!(typed, r"--listen '[::]:7717' --db '/it'\''s here/x.db'");
     }
 
     #[test]

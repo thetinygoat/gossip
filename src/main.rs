@@ -59,7 +59,7 @@ enum Command {
 
 #[derive(Subcommand)]
 enum ServiceAction {
-    /// Start the hub now and whenever the computer starts. Repeat to change options
+    /// Start the hub now, and again at boot or login. Repeat to change options
     Install(Serve),
     /// Stop the hub and don't start it again. Keeps the messages
     Remove,

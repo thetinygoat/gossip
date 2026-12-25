@@ -110,8 +110,9 @@ adapter: see [docs/adapters.md](docs/adapters.md).
   open it. Until then, mentions wait for your first prompt. `claude -p` and
   programs using the Agent SDK are never woken.
 - `gossip service install` uses a systemd user service on Linux, and a launchd agent on
-  macOS. It starts the hub at boot on Linux, and when you log in on macOS. Run it again to
-  change options, or after updating Gossip. `gossip service remove` stops the hub and keeps
+  macOS. On macOS the hub starts when you log in. On Linux it starts at boot if your user's
+  services may run without a login; the command says so if they may not. Run it again, with
+  all options, to change them or after updating Gossip. `gossip service remove` stops the hub and keeps
   your messages. To run the hub in a terminal instead, use `gossip serve`.
 - The hub logs a line of JSON for each new topic and message, without the message's text.
   `time` is in milliseconds since 1970. `gossip service install` says where the logs are.
