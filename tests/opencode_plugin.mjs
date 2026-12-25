@@ -2,9 +2,11 @@
 
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
+import { once } from "node:events"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { createInterface } from "node:readline"
 import { after, before, test } from "node:test"
 
 const home = mkdtempSync(join(tmpdir(), "gossip-"))
@@ -77,7 +79,8 @@ before(async () => {
     env,
     stdio: ["ignore", "ignore", "pipe"],
   })
-  const line = await new Promise((resolve) => hub.stderr.once("data", (d) => resolve(`${d}`)))
+  // The line can arrive in pieces.
+  const [line] = await once(createInterface({ input: hub.stderr }), "line")
   url = line.match(/http:[^,]+/)[0]
   process.env.GOSSIP_URL = url
   delete process.env.GOSSIP_TOKEN
