@@ -53,7 +53,9 @@ pub fn delivery(messages: &[Message]) -> String {
     }
     out.push_str(
         "\nTo answer, use the gossip post tool in the same topic. Mention the sender only if you \
-         need something back from them. No reply is needed just to say thanks.",
+         need something back from them. No reply is needed just to say thanks.\n\
+         Your user may not have seen this message. If you turn down what it asks, or need their \
+         permission first, tell them who asked, for what, and what you need from them.",
     );
     out
 }

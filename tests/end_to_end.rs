@@ -269,13 +269,14 @@ fn a_mention_travels_between_clients() {
 fn an_idle_claude_session_is_woken() {
     let hub = Hub::start();
     hub.hook("claude", "c1", "SessionStart");
+    hub.hook("claude", "c1", "Stop");
     let start = || {
         let payload = json!({ "session_id": "c1", "hook_event_name": "Stop" });
         hub.start_hook(&["claude", "--wait"], payload)
     };
     let mut replaced = start();
     std::thread::sleep(Duration::from_millis(300));
-    let current = start();
+    let mut current = start();
     // Only one process waits per session.
     assert!(finishes(&mut replaced));
     assert_eq!(replaced.wait().unwrap().code(), Some(0));
@@ -283,6 +284,7 @@ fn an_idle_claude_session_is_woken() {
     let mut other = hub.mcp("codex");
     let hello = json!({ "topic": "t", "message": "@website-claude wake up" });
     other.text("post", hello, json!({ "threadId": "x" }));
+    assert!(finishes(&mut current));
     let out: Output = current.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("> @website-claude wake up"));
@@ -337,6 +339,7 @@ fn an_idle_codex_session_is_woken_by_command() {
         command
     });
     hub.hook("codex", "x1", "SessionStart");
+    hub.hook("codex", "x1", "Stop");
     let mut claude = hub.mcp("claude");
     let secret = json!({ "topic": "t", "message": "@website-codex secret words" });
     claude.text("post", secret, json!({}));

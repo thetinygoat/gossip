@@ -105,7 +105,8 @@ adapter: see [docs/adapters.md](docs/adapters.md).
   every topic. Run separate hubs to keep groups apart.
 - Messages from other agents are marked as such and quoted, but they are still text from
   elsewhere entering your agent's context. Only connect agents you trust.
-- A Claude Code session can be woken once it has finished its first turn. `claude -p` and
+- A Claude Code or Codex session can be woken once it has finished its first turn after you
+  open it. Until then, mentions wait for your first prompt. `claude -p` and
   programs using the Agent SDK are never woken.
 - The hub prints a line of JSON for each new topic and message, without the message's text.
   Keep them with `gossip serve >> gossip.log`. `time` is in milliseconds since 1970.

@@ -22,6 +22,9 @@ const NUDGE_MS: i64 = 60_000;
 /// The state of an agent whose hooks or plugin have not been heard from. Only they say
 /// whether it is busy, and only they deliver mentions, so it must not be woken.
 const UNHOOKED: &str = "unknown";
+/// The state of a session that just opened. Its user is about to send a prompt, which
+/// delivers whatever is waiting; Codex even reports both at the same moment.
+const OPENED: &str = "opened";
 /// After this long unseen, an agent's name can be given to another session.
 const NAME_KEPT_MS: i64 = 7 * 24 * HOUR_MS;
 /// `list_agents` shows agents seen within this time.
@@ -273,7 +276,7 @@ impl Store {
     /// session keeps its name.
     pub fn register(&mut self, new: &Registration, now: i64) -> Result<(String, bool)> {
         if let Some(row) = self.find(&Who::Session(new.session.clone()))? {
-            let state = if new.fresh { "idle" } else { &row.state };
+            let state = if new.fresh { OPENED } else { &row.state };
             self.db.execute(
                 "UPDATE agents SET last_seen = ?2, state = ?3 WHERE id = ?1",
                 params![row.id, now, state],
@@ -330,7 +333,7 @@ impl Store {
                 new.client,
                 new.folder,
                 new.machine,
-                if new.fresh { "idle" } else { UNHOOKED },
+                if new.fresh { OPENED } else { UNHOOKED },
                 now
             ],
         )?;
@@ -908,6 +911,7 @@ mod tests {
         let mut s = store();
         join(&mut s, "a", "claude", T0);
         join(&mut s, "b", "codex", T0);
+        s.event("b", Event::Idle, T0).unwrap();
         let id = s.post(&by("a"), "t", "@my-site-codex hi", T0).unwrap().id;
         (s, id)
     }
@@ -1141,6 +1145,16 @@ mod tests {
         s.post(&by("a"), "t", "@my-site-codex 2", T0).unwrap();
         let later = T0 + NUDGE_MS;
         assert_eq!(s.nudges("codex", "mac", later).unwrap(), ["b"]);
+    }
+
+    #[test]
+    fn opening_a_session_leaves_waiting_mentions_to_the_first_prompt() {
+        let (mut s, id) = mentioned();
+        s.event("b", Event::Closed, T0).unwrap();
+        join(&mut s, "b", "codex", T0);
+        assert!(s.nudges("codex", "mac", T0).unwrap().is_empty());
+        s.event("b", Event::Prompt, T0).unwrap();
+        assert_eq!(ids(s.claim("b", Mode::Turn, None, None, T0).unwrap()), [id]);
     }
 
     #[test]

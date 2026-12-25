@@ -263,6 +263,7 @@ impl Server {
                 a.machine,
                 match a.state.as_str() {
                     "unknown" => "sees mentions only when it reads",
+                    "opened" => "just opened",
                     state => state,
                 },
                 ago(a.last_seen)
