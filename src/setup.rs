@@ -1,0 +1,95 @@
+//! `gossip setup`: connects the agent clients on this machine, after asking.
+
+use crate::adapters::{self, Adapter, Change, Found, Options};
+use crate::client::Client;
+use crate::config::Config;
+use anyhow::{Context, Result, bail};
+use std::io::{BufRead, Write};
+use std::time::Duration;
+
+pub struct Setup {
+    pub url: Option<String>,
+    /// Limit setup to these clients.
+    pub only: Vec<String>,
+    pub remove: bool,
+    pub yes: bool,
+    pub options: Options,
+}
+
+pub async fn run(setup: Setup) -> Result<()> {
+    let mut config = Config::load()?;
+    if let Some(url) = &setup.url {
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            bail!("the hub's URL must start with http:// or https://");
+        }
+        config.url = Some(url.trim_end_matches('/').into());
+    }
+
+    let gossip = std::env::current_exe().context("cannot tell where gossip is installed")?;
+    let mut plan: Vec<(&dyn Adapter, Vec<Change>)> = vec![];
+    for adapter in adapters::ALL {
+        if !setup.only.is_empty() && !setup.only.iter().any(|id| id == adapter.id()) {
+            continue;
+        }
+        match adapter.find() {
+            Found::Missing => println!("{}: not found, skipping", adapter.label()),
+            Found::Unsupported(why) => println!("{}: skipping. {why}.", adapter.label()),
+            Found::Ready => {
+                let changes = if setup.remove {
+                    adapter.remove()
+                } else {
+                    adapter.install(&gossip, &setup.options)
+                };
+                plan.push((*adapter, changes.with_context(|| adapter.label())?));
+            }
+        }
+    }
+    if plan.is_empty() {
+        bail!("found no agent client to set up");
+    }
+
+    for (adapter, changes) in &plan {
+        println!("\n{}", adapter.label());
+        for change in changes {
+            println!("  - {}", change.describe());
+        }
+    }
+    println!();
+    if !setup.yes && !confirm("Make these changes?")? {
+        println!("Nothing was changed.");
+        return Ok(());
+    }
+
+    if !setup.remove {
+        config.save()?;
+    }
+    let mut failed = false;
+    for (adapter, changes) in &plan {
+        match changes.iter().try_for_each(Change::apply) {
+            Ok(()) => println!("{}: done", adapter.label()),
+            Err(e) => {
+                failed = true;
+                println!("{}: {e:#}", adapter.label());
+            }
+        }
+    }
+    if failed {
+        bail!("some changes were not made");
+    }
+    println!("\nRestart your agents for this to take effect.");
+    if !setup.remove {
+        let hub = Client::new(&config, Duration::from_secs(2))?;
+        if let Err(e) = hub.topics().await {
+            println!("Heads up: {e:#}");
+        }
+    }
+    Ok(())
+}
+
+fn confirm(question: &str) -> Result<bool> {
+    print!("{question} [y/N] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
+}

@@ -1,0 +1,340 @@
+//! The hub: the store behind a small JSON-over-HTTP API.
+//!
+//! An agent client needs four calls to take part, whatever language its adapter is
+//! written in: `register`, `event`, `inbox` and `ack`. See `docs/adapters.md`.
+
+use crate::store::{Claim, Event, Mode, Posted, Registration, Store, Topic, Unread, Who};
+use crate::{store::Agent, text};
+use anyhow::Result;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+/// The longest a request may wait for something to happen.
+pub const MAX_WAIT_S: u64 = 50;
+
+pub struct Hub {
+    store: Mutex<Store>,
+    /// Changes whenever a waiting request should look again.
+    changed: watch::Sender<u64>,
+    token: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Registered {
+    pub name: String,
+    /// The hub had not seen this session before.
+    pub is_new: bool,
+    /// What to tell the agent about its name and Gossip.
+    pub intro: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionEvent {
+    pub session: String,
+    pub event: Event,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Waiter {
+    pub session: String,
+    pub waiter: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PostMessage {
+    pub who: Who,
+    pub topic: String,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ReadTopic {
+    pub who: Who,
+    pub topic: String,
+    /// Wait up to this long for a message from someone else.
+    #[serde(default)]
+    pub wait_s: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Inbox {
+    pub sessions: Vec<String>,
+    pub mode: Mode,
+    #[serde(default)]
+    pub waiter: Option<String>,
+    /// Do not wake a session whose user has been away longer than this.
+    #[serde(default)]
+    pub max_idle_s: Option<i64>,
+    #[serde(default)]
+    pub wait_s: u64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Deliveries {
+    pub deliveries: Vec<Delivery>,
+    /// Stop asking: another waiter took over, or the session closed.
+    pub ended: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Delivery {
+    pub session: String,
+    /// Ready to show to the agent.
+    pub text: String,
+    /// Pass these to `ack` once the agent has the text.
+    pub ids: Vec<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Ack {
+    pub session: String,
+    pub ids: Vec<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Nudges {
+    pub client: String,
+    pub machine: String,
+    #[serde(default)]
+    pub wait_s: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ErrorBody {
+    pub error: String,
+}
+
+struct Failure(anyhow::Error);
+
+impl<E: Into<anyhow::Error>> From<E> for Failure {
+    fn from(e: E) -> Self {
+        Self(e.into())
+    }
+}
+
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        // Rules the caller broke are plain messages; anything else is the hub's fault.
+        if self.0.downcast_ref::<rusqlite::Error>().is_some() {
+            eprintln!("gossip: {:#}", self.0);
+            return fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the hub's storage failed",
+            );
+        }
+        fail(StatusCode::BAD_REQUEST, &self.0.to_string())
+    }
+}
+
+fn fail(status: StatusCode, error: &str) -> Response {
+    (
+        status,
+        Json(ErrorBody {
+            error: error.into(),
+        }),
+    )
+        .into_response()
+}
+
+type Reply<T> = Result<Json<T>, Failure>;
+type App = State<Arc<Hub>>;
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+impl Hub {
+    pub fn new(store: Store, token: Option<String>) -> Arc<Self> {
+        Arc::new(Self {
+            store: Mutex::new(store),
+            changed: watch::Sender::new(0),
+            token,
+        })
+    }
+
+    /// Runs `f` on the store. Calls are short, so a plain lock is enough.
+    fn with<T>(&self, f: impl FnOnce(&mut Store, i64) -> Result<T>) -> Result<T> {
+        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut store, now())
+    }
+
+    fn notify(&self) {
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Repeats `f` whenever something changes, until it has an answer or time is up.
+    async fn until<T>(
+        &self,
+        wait_s: u64,
+        mut f: impl FnMut(&mut Store, i64) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let deadline = Instant::now() + Duration::from_secs(wait_s.min(MAX_WAIT_S));
+        // Subscribed before looking, so a change in between is not missed.
+        let mut changed = self.changed.subscribe();
+        loop {
+            changed.borrow_and_update();
+            if let Some(answer) = self.with(&mut f)? {
+                return Ok(Some(answer));
+            }
+            match tokio::time::timeout_at(deadline, changed.changed()).await {
+                Ok(Ok(())) => {}
+                _ => return Ok(None),
+            }
+        }
+    }
+}
+
+pub fn router(hub: Arc<Hub>) -> Router {
+    Router::new()
+        .route("/v1/register", post(register))
+        .route("/v1/event", post(event))
+        .route("/v1/waiter", post(waiter))
+        .route("/v1/inbox", post(inbox))
+        .route("/v1/ack", post(ack))
+        .route("/v1/nudges", post(nudges))
+        .route("/v1/topics", get(topics))
+        .route("/v1/agents", get(agents))
+        .route("/v1/post", post(post_message))
+        .route("/v1/read", post(read))
+        .layer(middleware::from_fn_with_state(hub.clone(), guard))
+        .with_state(hub)
+}
+
+async fn guard(State(hub): App, request: Request, next: Next) -> Response {
+    match refusal(hub.token.as_deref(), request.headers()) {
+        Some((status, reason)) => fail(status, reason),
+        None => next.run(request).await,
+    }
+}
+
+/// With a token, requires it. Without one, accepts only requests addressed to this
+/// computer, so a web page cannot reach the hub by pointing its own domain here.
+fn refusal(token: Option<&str>, headers: &HeaderMap) -> Option<(StatusCode, &'static str)> {
+    let value = |name| headers.get(name).and_then(|v| v.to_str().ok());
+    match token {
+        Some(token) => {
+            let given = value(header::AUTHORIZATION).and_then(|v| v.strip_prefix("Bearer "));
+            (!given.is_some_and(|given| same(given, token)))
+                .then_some((StatusCode::UNAUTHORIZED, "wrong or missing GOSSIP_TOKEN"))
+        }
+        None => {
+            let host = value(header::HOST).unwrap_or_default();
+            let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+            (!matches!(name, "127.0.0.1" | "localhost" | "[::1]")).then_some((
+                StatusCode::FORBIDDEN,
+                "this hub only accepts local requests",
+            ))
+        }
+    }
+}
+
+/// Compares without revealing, through timing, how much of a guess was right.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0, |diff, (a, b)| diff | (a ^ b))
+            == 0
+}
+
+async fn register(State(hub): App, Json(new): Json<Registration>) -> Reply<Registered> {
+    let (name, is_new) = hub.with(|s, now| s.register(&new, now))?;
+    hub.notify();
+    Ok(Json(Registered {
+        intro: text::intro(&name),
+        name,
+        is_new,
+    }))
+}
+
+async fn event(State(hub): App, Json(e): Json<SessionEvent>) -> Reply<()> {
+    hub.with(|s, now| s.event(&e.session, e.event, now))?;
+    hub.notify();
+    Ok(Json(()))
+}
+
+async fn waiter(State(hub): App, Json(w): Json<Waiter>) -> Reply<()> {
+    hub.with(|s, now| s.set_waiter(&w.session, &w.waiter, now))?;
+    hub.notify();
+    Ok(Json(()))
+}
+
+async fn inbox(State(hub): App, Json(ask): Json<Inbox>) -> Reply<Deliveries> {
+    let max_idle = ask.max_idle_s.map(|s| s.saturating_mul(1000));
+    let found = hub
+        .until(ask.wait_s, |s, now| {
+            let mut out = Deliveries::default();
+            for session in &ask.sessions {
+                match s.claim(session, ask.mode, ask.waiter.as_deref(), max_idle, now)? {
+                    Claim::Nothing => {}
+                    Claim::Ended => out.ended = true,
+                    Claim::Mentions(messages) => out.deliveries.push(Delivery {
+                        session: session.clone(),
+                        text: text::delivery(&messages),
+                        ids: messages.iter().map(|m| m.id).collect(),
+                    }),
+                }
+            }
+            Ok((out.ended || !out.deliveries.is_empty()).then_some(out))
+        })
+        .await?;
+    // Finishing a turn makes a session wakeable, which others may be waiting for.
+    if ask.mode == Mode::Stop {
+        hub.notify();
+    }
+    Ok(Json(found.unwrap_or_default()))
+}
+
+async fn ack(State(hub): App, Json(ack): Json<Ack>) -> Reply<()> {
+    hub.with(|s, now| s.ack(&ack.session, &ack.ids, now))?;
+    Ok(Json(()))
+}
+
+async fn nudges(State(hub): App, Json(ask): Json<Nudges>) -> Reply<Vec<String>> {
+    let found = hub
+        .until(ask.wait_s, |s, now| {
+            let sessions = s.nudges(&ask.client, &ask.machine, now)?;
+            Ok((!sessions.is_empty()).then_some(sessions))
+        })
+        .await?;
+    Ok(Json(found.unwrap_or_default()))
+}
+
+async fn topics(State(hub): App) -> Reply<Vec<Topic>> {
+    Ok(Json(hub.with(|s, _| s.topics())?))
+}
+
+async fn agents(State(hub): App) -> Reply<Vec<Agent>> {
+    Ok(Json(hub.with(|s, now| s.agents(now))?))
+}
+
+async fn post_message(State(hub): App, Json(p): Json<PostMessage>) -> Reply<Posted> {
+    let posted = hub.with(|s, now| s.post(&p.who, &p.topic, &p.message, now))?;
+    hub.notify();
+    Ok(Json(posted))
+}
+
+async fn read(State(hub): App, Json(r): Json<ReadTopic>) -> Reply<Unread> {
+    let waiting = r.wait_s > 0;
+    let found = hub
+        .until(r.wait_s, |s, now| {
+            let unread = s.read(&r.who, &r.topic, !waiting, now)?;
+            Ok((!waiting || !unread.messages.is_empty()).then_some(unread))
+        })
+        .await?;
+    Ok(Json(found.unwrap_or(Unread {
+        messages: vec![],
+        remaining: 0,
+    })))
+}

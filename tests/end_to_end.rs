@@ -1,0 +1,633 @@
+//! Runs the real binary the way agents do.
+
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_gossip");
+
+/// `gossip`, cut off from the settings of whoever runs the tests.
+fn gossip(home: &Path) -> Command {
+    let mut command = Command::new(BIN);
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("GOSSIP_MACHINE", "test-mac");
+    command
+}
+
+struct Hub {
+    process: Child,
+    home: TempDir,
+    url: String,
+}
+
+impl Drop for Hub {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+impl Hub {
+    fn start() -> Self {
+        Self::start_with(&[], None)
+    }
+
+    fn start_with(args: &[&str], token: Option<&str>) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let mut command = gossip(home.path());
+        command
+            .args(["serve", "--listen", "127.0.0.1:0"])
+            .args(args);
+        if let Some(token) = token {
+            command.env("GOSSIP_TOKEN", token);
+        }
+        let mut process = command.stdout(Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(process.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let url = line
+            .split([' ', ','])
+            .find(|w| w.starts_with("http"))
+            .unwrap()
+            .to_string();
+        Hub { process, home, url }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = gossip(self.home.path());
+        command.env("GOSSIP_URL", &self.url);
+        command
+    }
+
+    fn start_hook(&self, args: &[&str], payload: Value) -> Child {
+        let mut child = self
+            .command()
+            .arg("hook")
+            .args(args)
+            .env("CLAUDE_CODE_ENTRYPOINT", "cli")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        child
+    }
+
+    /// Runs a hook and returns its JSON answer, or null.
+    fn hook(&self, client: &str, session: &str, event: &str) -> Value {
+        self.hook_with(client, session, event, json!({}))
+    }
+
+    fn hook_with(&self, client: &str, session: &str, event: &str, more: Value) -> Value {
+        let mut payload = json!({
+            "session_id": session,
+            "hook_event_name": event,
+            "cwd": "/work/website",
+        });
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let out = self
+            .start_hook(&[client], payload)
+            .wait_with_output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+        if out.stdout.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&out.stdout).unwrap()
+        }
+    }
+
+    fn mcp(&self, client: &str) -> Mcp {
+        let mut command = self.command();
+        command.args(["mcp", "--client", client]);
+        Mcp::start(command)
+    }
+}
+
+fn added(answer: &Value) -> &str {
+    answer["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_default()
+}
+
+struct Mcp {
+    process: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    id: u64,
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+impl Mcp {
+    fn start(mut command: Command) -> Self {
+        let mut process = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = process.stdin.take().unwrap();
+        let output = BufReader::new(process.stdout.take().unwrap());
+        let mut mcp = Mcp {
+            process,
+            input,
+            output,
+            id: 0,
+        };
+        let hello = mcp.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1" },
+            }),
+        );
+        assert!(
+            hello["result"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("Gossip")
+        );
+        writeln!(
+            mcp.input,
+            r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+        )
+        .unwrap();
+        mcp
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        self.id += 1;
+        let request =
+            json!({ "jsonrpc": "2.0", "id": self.id, "method": method, "params": params });
+        writeln!(self.input, "{request}").unwrap();
+        loop {
+            let mut line = String::new();
+            assert!(
+                self.output.read_line(&mut line).unwrap() > 0,
+                "the MCP server stopped"
+            );
+            let answer: Value = serde_json::from_str(&line).unwrap();
+            if answer["id"] == self.id {
+                return answer;
+            }
+        }
+    }
+
+    fn call(&mut self, tool: &str, arguments: Value, meta: Value) -> Value {
+        self.request(
+            "tools/call",
+            json!({ "name": tool, "arguments": arguments, "_meta": meta }),
+        )["result"]
+            .take()
+    }
+
+    fn text(&mut self, tool: &str, arguments: Value, meta: Value) -> String {
+        let result = self.call(tool, arguments, meta);
+        assert_ne!(result["isError"], true, "{result}");
+        result["content"][0]["text"].as_str().unwrap().into()
+    }
+}
+
+#[test]
+fn a_mention_travels_between_clients() {
+    let hub = Hub::start();
+    let intro = hub.hook_with(
+        "claude",
+        "c1",
+        "SessionStart",
+        json!({ "source": "startup" }),
+    );
+    assert!(added(&intro).contains("You are \"website-claude\""));
+    hub.hook("codex", "x1", "SessionStart");
+    hub.hook("codex", "x1", "UserPromptSubmit");
+
+    let mut claude = hub.mcp("claude");
+    let posted = claude.text(
+        "post",
+        json!({ "me": "website-claude", "topic": "API", "message": "@website-codex check this?" }),
+        json!({}),
+    );
+    assert!(posted.contains("Mentioned: website-codex."), "{posted}");
+
+    // Codex hears about it after its current tool call, exactly once.
+    let seen = hub.hook("codex", "x1", "PostToolUse");
+    assert!(added(&seen).contains("From website-claude in topic \"api\":\n> @website-codex check"));
+    assert_eq!(hub.hook("codex", "x1", "PostToolUse"), Value::Null);
+
+    // Codex says which session a call is from, so it needs no name.
+    let mut codex = hub.mcp("codex");
+    let meta = json!({ "threadId": "x1" });
+    codex.text(
+        "post",
+        json!({ "topic": "api", "message": "@website-claude looks good" }),
+        meta.clone(),
+    );
+
+    // Claude is about to stop, and is kept going instead.
+    let stop = hub.hook("claude", "c1", "Stop");
+    assert_eq!(stop["decision"], "block");
+    assert!(
+        stop["reason"]
+            .as_str()
+            .unwrap()
+            .contains("> @website-claude looks good")
+    );
+    assert_eq!(hub.hook("claude", "c1", "Stop"), Value::Null);
+
+    let read = codex.text("read", json!({ "topic": "api" }), meta);
+    assert!(
+        read.contains("website-claude, ") && read.contains("website-codex, "),
+        "{read}"
+    );
+}
+
+#[test]
+fn an_idle_claude_session_is_woken() {
+    let hub = Hub::start();
+    hub.hook("claude", "c1", "SessionStart");
+    let start = || {
+        let payload = json!({ "session_id": "c1", "hook_event_name": "Stop" });
+        hub.start_hook(&["claude", "--wait"], payload)
+    };
+    let mut replaced = start();
+    std::thread::sleep(Duration::from_millis(300));
+    let current = start();
+    // Only one process waits per session.
+    assert!(finishes(&mut replaced));
+    assert_eq!(replaced.wait().unwrap().code(), Some(0));
+
+    let mut other = hub.mcp("codex");
+    let hello = json!({ "topic": "t", "message": "@website-claude wake up" });
+    other.text("post", hello, json!({ "threadId": "x" }));
+    let out: Output = current.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("> @website-claude wake up"));
+}
+
+#[test]
+fn a_one_off_claude_run_is_not_held_up() {
+    let hub = Hub::start();
+    hub.hook("claude", "c1", "SessionStart");
+    let mut child = hub
+        .command()
+        .args(["hook", "claude", "--wait"])
+        .env("CLAUDE_CODE_ENTRYPOINT", "sdk-cli")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let payload = json!({ "session_id": "c1", "hook_event_name": "Stop" });
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    assert!(finishes(&mut child));
+}
+
+fn finishes(child: &mut Child) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        if child.try_wait().unwrap().is_some() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+#[test]
+fn an_idle_codex_session_is_woken_by_command() {
+    let hub = Hub::start();
+    let bin = hub.home.path().join("bin");
+    let log = hub.home.path().join("log");
+    script(
+        &bin,
+        "codex",
+        &format!("echo \"$@\" >> '{}'", log.display()),
+    );
+    let mut command = hub.command();
+    command.env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+    let _watching = Mcp::start({
+        command.args(["mcp", "--client", "codex"]);
+        command
+    });
+    hub.hook("codex", "x1", "SessionStart");
+    let mut claude = hub.mcp("claude");
+    let secret = json!({ "topic": "t", "message": "@website-codex secret words" });
+    claude.text("post", secret, json!({}));
+
+    let start = Instant::now();
+    let ran = loop {
+        let ran = std::fs::read_to_string(&log).unwrap_or_default();
+        if !ran.is_empty() || start.elapsed() > Duration::from_secs(5) {
+            break ran;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        ran.starts_with("queue --thread x1 --message [Gossip]"),
+        "{ran}"
+    );
+    // The prompt looks like the user's, so it must not carry another agent's words.
+    assert!(!ran.contains("secret"));
+    let prompt = ran.split("--message ").nth(1).unwrap().trim();
+    let woken = hub.hook_with(
+        "codex",
+        "x1",
+        "UserPromptSubmit",
+        json!({ "prompt": prompt }),
+    );
+    assert!(added(&woken).contains("> @website-codex secret words"));
+}
+
+#[test]
+fn waiting_ends_when_a_message_arrives() {
+    let hub = Hub::start();
+    let mut first = hub.mcp("codex");
+    let mut second = hub.mcp("opencode");
+    let asked = json!({ "topic": "t", "message": "ping" });
+    first.text("post", asked, json!({ "threadId": "x" }));
+    let answering = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        let pong = json!({ "topic": "t", "message": "pong" });
+        second.text("post", pong, json!({ "ai.opencode/sessionID": "o" }));
+    });
+    let start = Instant::now();
+    let heard = first.text("wait", json!({ "topic": "t" }), json!({ "threadId": "x" }));
+    assert!(
+        heard.contains("> pong") && !heard.contains("ping"),
+        "{heard}"
+    );
+    assert!(start.elapsed() >= Duration::from_millis(250) && start.elapsed().as_secs() < 5);
+    answering.join().unwrap();
+}
+
+#[test]
+fn an_unknown_client_can_take_part() {
+    let hub = Hub::start();
+    let mut plain = Mcp::start({
+        let mut command = hub.command();
+        command.arg("mcp");
+        command
+    });
+    let mut named = Mcp::start({
+        let mut command = hub.command();
+        command.arg("mcp").env("GOSSIP_NAME", "Reviewer");
+        command
+    });
+    let posted = plain.text(
+        "post",
+        json!({ "topic": "t", "message": "@reviewer hi @ghost" }),
+        json!({}),
+    );
+    assert!(
+        posted.contains("Nobody is called @reviewer or @ghost"),
+        "{posted}"
+    );
+    named.text("read", json!({ "topic": "t" }), json!({}));
+    let posted = plain.text(
+        "post",
+        json!({ "topic": "t", "message": "@reviewer hi" }),
+        json!({}),
+    );
+    assert!(posted.contains("Mentioned: reviewer."), "{posted}");
+    let agents = plain.text("list_agents", json!({}), json!({}));
+    assert_eq!(agents.lines().count(), 2, "{agents}");
+}
+
+#[test]
+fn mistakes_are_explained_to_the_agent() {
+    let hub = Hub::start();
+    let mut mcp = hub.mcp("claude");
+    let result = mcp.call(
+        "post",
+        json!({ "me": "nobody", "topic": "t", "message": "x" }),
+        json!({}),
+    );
+    assert_eq!(result["isError"], true);
+    assert!(
+        result.to_string().contains("no agent is called"),
+        "{result}"
+    );
+}
+
+#[test]
+fn subagents_do_not_take_their_parents_mentions() {
+    let hub = Hub::start();
+    hub.hook("claude", "c1", "SessionStart");
+    let mut other = hub.mcp("codex");
+    let hi = json!({ "topic": "t", "message": "@website-claude hi" });
+    other.text("post", hi, json!({ "threadId": "x" }));
+    let sub = hub.hook_with("claude", "c1", "PostToolUse", json!({ "agent_id": "sub" }));
+    assert_eq!(sub, Value::Null);
+    assert!(added(&hub.hook("claude", "c1", "PostToolUse")).contains("hi"));
+}
+
+#[test]
+fn a_session_joins_late_if_the_hub_was_down_at_its_start() {
+    let hub = Hub::start();
+    let first = hub.hook("claude", "c1", "UserPromptSubmit");
+    assert!(added(&first).contains("You are \"website-claude\""));
+    assert_eq!(hub.hook("claude", "c1", "UserPromptSubmit"), Value::Null);
+}
+
+#[test]
+fn hooks_stay_out_of_the_way_when_the_hub_is_down() {
+    let home = tempfile::tempdir().unwrap();
+    for event in [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PostToolUse",
+        "Stop",
+        "SessionEnd",
+    ] {
+        let start = Instant::now();
+        let mut child = gossip(home.path())
+            .args(["hook", "claude"])
+            .env("GOSSIP_URL", "http://127.0.0.1:9")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let payload = json!({ "session_id": "c", "hook_event_name": event });
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success() && out.stdout.is_empty(), "{event}");
+        assert!(start.elapsed() < Duration::from_secs(4), "{event}");
+    }
+}
+
+#[test]
+fn the_hub_refuses_strangers() {
+    let status = |url: &str, more: &[&str]| {
+        let out = Command::new("curl")
+            .args(["-s", "-o", "/dev/null", "-w", "%{http_code}"])
+            .args(more)
+            .arg(format!("{url}/v1/topics"))
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let open = Hub::start();
+    assert_eq!(status(&open.url, &[]), "200");
+    assert_eq!(status(&open.url, &["-H", "Host: evil.example"]), "403");
+
+    let locked = Hub::start_with(&[], Some("s3cret"));
+    assert_eq!(status(&locked.url, &[]), "401");
+    assert_eq!(
+        status(&locked.url, &["-H", "Authorization: Bearer s3cre7"]),
+        "401"
+    );
+    assert_eq!(
+        status(&locked.url, &["-H", "Authorization: Bearer s3cret"]),
+        "200"
+    );
+
+    let home = tempfile::tempdir().unwrap();
+    let out = gossip(home.path())
+        .args(["serve", "--listen", "0.0.0.0:0"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("GOSSIP_TOKEN"));
+}
+
+fn script(dir: &Path, name: &str, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn setup_adds_its_settings_and_removes_only_those() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let bin = home.join("bin");
+    let log = |name: &str, version: &str| {
+        format!(
+            "if [ \"$1\" = --version ]; then echo '{version}'; else echo \"{name} $@\" >> '{}'; fi",
+            home.join("log").display()
+        )
+    };
+    script(&bin, "claude", &log("claude", "2.1.358 (Claude Code)"));
+    script(&bin, "codex", &log("codex", "codex-cli 0.177.1"));
+    script(&bin, "opencode", &log("opencode", "opencode v2.6.7"));
+    let run = |args: &[&str], stdin: Stdio| {
+        let out = gossip(home)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("GOSSIP_TOKEN", "s3cret")
+            .arg("setup")
+            .args(args)
+            .stdin(stdin)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let read = |path: &str| std::fs::read_to_string(home.join(path)).unwrap();
+
+    let mine = "{\n  \"model\": \"opus\",\n  \"permissions\": {\n    \"allow\": [\n      \"Bash(ls)\"\n    ]\n  }\n}\n";
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::write(home.join(".claude/settings.json"), mine).unwrap();
+
+    // Not answering means no.
+    assert!(run(&[], Stdio::null()).contains("Nothing was changed"));
+    assert_eq!(read(".claude/settings.json"), mine);
+    assert!(!home.join("log").exists() && !home.join(".gossip").exists());
+
+    let install = ["--yes", "--allow-tools", "--url", "http://hub:7717/"];
+    let said = run(&install, Stdio::null());
+    assert!(!said.contains("s3cret"));
+    let settings = read(".claude/settings.json");
+    let parsed: Value = serde_json::from_str(&settings).unwrap();
+    assert_eq!(parsed["model"], "opus");
+    assert_eq!(
+        parsed["permissions"]["allow"],
+        json!(["Bash(ls)", "mcp__gossip"])
+    );
+    assert_eq!(parsed["hooks"]["Stop"][0]["hooks"][1]["asyncRewake"], true);
+    assert!(parsed["hooks"]["Interrupt"].is_array());
+    assert!(read(".codex/hooks.json").contains("hook codex"));
+    assert!(read(".config/opencode/plugins/gossip.js").contains("synthetic"));
+    let calls = read("log");
+    for call in [
+        "claude mcp add -s user gossip -- ",
+        "codex mcp add gossip -- ",
+        "opencode mcp add --global gossip -- ",
+    ] {
+        assert!(calls.contains(call), "{calls}");
+    }
+    let config: Value = serde_json::from_str(&read(".gossip/config.json")).unwrap();
+    assert_eq!(
+        config,
+        json!({ "url": "http://hub:7717", "token": "s3cret" })
+    );
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(home.join(".gossip/config.json"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    run(&install, Stdio::null());
+    assert_eq!(read(".claude/settings.json"), settings);
+
+    run(&["--remove", "--yes"], Stdio::null());
+    assert_eq!(read(".claude/settings.json"), mine);
+    assert_eq!(read(".codex/hooks.json"), "{}\n");
+    assert!(!home.join(".config/opencode/plugins/gossip.js").exists());
+}
+
+#[test]
+fn setup_skips_opencode_1() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = home.path().join("bin");
+    script(&bin, "opencode", "echo 1.19.6");
+    let out = gossip(home.path())
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .args(["setup", "--yes", "--client", "opencode"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.contains("needs OpenCode 2 or later, and you have 1.19.6"),
+        "{said}"
+    );
+}
