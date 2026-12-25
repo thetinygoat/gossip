@@ -85,12 +85,24 @@ async fn handle(client: &Client, client_id: &str, payload: &Payload) -> Result<(
         }
         "UserPromptSubmit" => {
             // Also covers sessions that started while the hub was down.
-            let joined = client.register(&register(false)).await?;
             let woken = text::is_wake_up(&payload.prompt);
-            let kind = if woken { Event::Working } else { Event::Prompt };
-            client.event(session, kind).await?;
-            let intro = joined.is_new.then_some(joined.intro);
             let nudged = payload.prompt.trim() == text::NUDGE;
+            let kind = if woken { Event::Working } else { Event::Prompt };
+            let joined = async {
+                let joined = client.register(&register(false)).await?;
+                client.event(session, kind).await?;
+                Ok::<_, anyhow::Error>(joined)
+            };
+            let joined = match joined.await {
+                Ok(joined) => joined,
+                Err(e) => {
+                    if nudged {
+                        print(&context(event, text::NOT_FETCHED))?;
+                    }
+                    return Err(e);
+                }
+            };
+            let intro = joined.is_new.then_some(joined.intro);
             deliver(client, session, Mode::Turn, |found| {
                 let text = match found {
                     Ok(None) if nudged => Some(text::NOTHING_LEFT),
@@ -111,10 +123,17 @@ async fn handle(client: &Client, client_id: &str, payload: &Payload) -> Result<(
         }
         "Stop" => {
             let block = |text: &str| json!({ "decision": "block", "reason": text });
-            deliver(client, session, Mode::Stop, |found| {
+            let mut lost = false;
+            let result = deliver(client, session, Mode::Stop, |found| {
+                lost = found.is_err();
                 found.ok().flatten().map(block)
             })
-            .await
+            .await;
+            if lost {
+                // The hub may think it kept the session going, but it is stopping.
+                client.event(session, Event::Idle).await?;
+            }
+            result
         }
         "Interrupt" => client.event(session, Event::Interrupted).await,
         "SessionEnd" => client.event(session, Event::Closed).await,

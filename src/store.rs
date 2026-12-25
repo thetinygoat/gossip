@@ -495,7 +495,7 @@ impl Store {
     pub fn read(&mut self, who: &Who, topic: &str, history: bool, now: i64) -> Result<Unread> {
         let agent = self.agent(who, now)?;
         let topic = topic_name(topic)?;
-        let position: Option<i64> = self
+        let mut position: Option<i64> = self
             .db
             .query_row(
                 "SELECT message_id FROM reads WHERE agent_id = ?1 AND topic = ?2",
@@ -503,6 +503,21 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
+        let whole = crate::text::DELIVERED_CHARS as i64;
+        if position.is_none() {
+            // Too many mentions not seen in full for one read: go through the topic in
+            // order from the oldest, so that none is skipped.
+            let (count, oldest): (i64, Option<i64>) = self.db.query_row(
+                "SELECT COUNT(*), MIN(m.id) FROM mentions n JOIN messages m ON m.id = n.message_id
+                 WHERE n.agent_id = ?1 AND m.topic = ?2
+                   AND (n.delivered_at IS NULL OR length(m.text) > ?3)",
+                params![agent.id, topic, whole],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if count > MAX_READ as i64 {
+                position = oldest.map(|id| id - 1);
+            }
+        }
         // A first read shows the latest part of the conversation, and any older mentions the
         // agent has not seen in full. After that, leave out what the agent wrote, and
         // mentions already put in front of it, unless they were cut short.
@@ -510,7 +525,6 @@ impl Store {
         const NEW: &str = "topic = ?1 AND id > ?2 AND (?4 OR (author_id != ?3 AND NOT EXISTS (
              SELECT 1 FROM mentions WHERE message_id = messages.id AND agent_id = ?3
              AND delivered_at IS NOT NULL AND length(messages.text) <= ?5)))";
-        let whole = crate::text::DELIVERED_CHARS as i64;
 
         let tx = self.db.transaction()?;
         let messages: Vec<Message> = {
@@ -577,9 +591,7 @@ impl Store {
                 )?
                 .query_map(params![topic, agent.id, first.id, last.id], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
-            if !history {
-                own.clear();
-            }
+            own.retain(|id| messages.iter().any(|m| m.id == *id));
         }
         tx.commit()?;
         Ok(Unread {
@@ -651,10 +663,12 @@ impl Store {
             Mode::Turn => self.set_state(agent.id, "working")?,
             Mode::Stop if !deliver => {
                 self.set_state(agent.id, "idle")?;
-                // Whatever woke it is over, so mentions still waiting may wake it again.
+                // Whatever woke it is over, so mentions still waiting may wake it again. Not
+                // those just handed over but unconfirmed, or a failing hook wakes it forever.
                 self.db.execute(
-                    "UPDATE mentions SET nudged = 0 WHERE agent_id = ?1 AND delivered_at IS NULL",
-                    [agent.id],
+                    "UPDATE mentions SET nudged = 0
+                     WHERE agent_id = ?1 AND delivered_at IS NULL AND leased_until <= ?2",
+                    params![agent.id, now],
                 )?;
             }
             _ => {}
@@ -1242,6 +1256,54 @@ mod tests {
         assert_eq!((first.messages[0].id, first.remaining), (id, 0));
         assert_eq!(first.messages[1].text, "later 5");
         assert!(s.read(&by("b"), "t", true, T0).unwrap().messages.is_empty());
+    }
+
+    #[test]
+    fn a_hook_that_cannot_confirm_does_not_wake_the_agent_forever() {
+        let (mut s, _) = mentioned();
+        let mut woken = 0;
+        for n in 0..200 {
+            let now = T0 + 1 + n * (LEASE_MS + 1_000);
+            if !s.nudges("codex", "mac", now).unwrap().is_empty() {
+                woken += 1;
+                s.claim("b", Mode::Turn, None, None, now).unwrap();
+                s.claim("b", Mode::Stop, None, None, now + 1).unwrap();
+            }
+        }
+        assert_eq!(woken, MAX_NUDGES);
+    }
+
+    #[test]
+    fn a_first_read_with_too_many_mentions_skips_none() {
+        let mut s = store();
+        join(&mut s, "a", "claude", T0);
+        join(&mut s, "b", "codex", T0);
+        let long = format!(
+            "@my-site-codex {}",
+            "x".repeat(crate::text::DELIVERED_CHARS)
+        );
+        let sent: Vec<i64> = (0..=MAX_READ)
+            .map(|_| s.post(&by("a"), "t", &long, T0).unwrap().id)
+            .collect();
+        s.ack("b", &sent, T0).unwrap();
+        let mut seen = vec![];
+        for _ in 0..3 {
+            let unread = s.read(&by("b"), "t", true, T0).unwrap();
+            seen.extend(unread.messages.iter().map(|m| m.id));
+        }
+        assert_eq!(seen, sent);
+    }
+
+    #[test]
+    fn only_returned_messages_are_marked_as_your_own() {
+        let (mut s, _) = mentioned();
+        s.post(&by("b"), "t", "reply", T0).unwrap();
+        for _ in 0..FIRST_READ {
+            s.post(&by("a"), "t", "later", T0).unwrap();
+        }
+        let unread = s.read(&by("b"), "t", true, T0).unwrap();
+        assert_eq!(unread.messages.len(), FIRST_READ + 1);
+        assert!(unread.own.is_empty());
     }
 
     #[test]
