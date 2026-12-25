@@ -869,7 +869,7 @@ fn the_service_is_installed_updated_and_removed() {
     for (args, reason) in attempts {
         let (ok, _, error) = run(args);
         assert!(!ok && error.contains(reason), "{error}");
-        assert!(error.contains("runs as before"), "{error}");
+        assert!(error.contains("starting again as it was"), "{error}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), installed);
         let start = Instant::now();
         while !answers() {

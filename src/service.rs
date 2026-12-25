@@ -163,7 +163,7 @@ pub async fn install(serve: Serve) -> Result<()> {
         };
         return Err(
             match write(&file, &previous).and_then(|()| manager.start(&file)) {
-                Ok(()) => e.context("nothing was changed, and the hub runs as before"),
+                Ok(()) => e.context("nothing was changed, and the hub is starting again as it was"),
                 Err(again) => e.context(format!("the hub is now stopped ({again:#})")),
             },
         );
@@ -416,6 +416,8 @@ fn plist(command: &[String], home: &Path) -> String {
     <key>SuccessfulExit</key>
     <false/>
   </dict>
+  <key>ThrottleInterval</key>
+  <integer>2</integer>
   <key>StandardOutPath</key>
   {log}
   <key>StandardErrorPath</key>
