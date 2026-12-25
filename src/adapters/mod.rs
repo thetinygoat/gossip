@@ -148,6 +148,10 @@ impl Change {
 
 /// Replaces a file in one step, keeping the previous version next to it.
 fn write_with_backup(path: &Path, contents: &str) -> Result<()> {
+    // Repeating setup must not replace the backup with a copy of our own work.
+    if read_if_present(path)?.as_deref() == Some(contents) {
+        return Ok(());
+    }
     // Settings are often symlinks into a dotfiles folder; change the real file.
     let path = &path.canonicalize().unwrap_or_else(|_| path.into());
     let sibling = |suffix: &str| {
@@ -220,6 +224,7 @@ mod tests {
         let (real, link) = (dir.path().join("real.json"), dir.path().join("link.json"));
         std::fs::write(&real, "old").unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_with_backup(&link, "new").unwrap();
         write_with_backup(&link, "new").unwrap();
         assert!(link.is_symlink());
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");

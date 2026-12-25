@@ -80,7 +80,7 @@ pub async fn run(setup: Setup) -> Result<()> {
     if !setup.remove {
         let hub = Client::new(&config, Duration::from_secs(2))?;
         if let Err(e) = hub.topics().await {
-            println!("Heads up: {e:#}");
+            println!("Heads up: {e}");
         }
     }
     Ok(())
