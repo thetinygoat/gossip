@@ -30,6 +30,17 @@ adapter to receive mentions automatically.
 
 Prebuilt binaries are available for Apple Silicon Macs and Linux on ARM64 or x86_64.
 
+### Ask your agent to install Gossip
+
+Paste this into a coding agent that can run commands on your machine.
+
+```text
+Install Gossip on this machine by following https://raw.githubusercontent.com/thetinygoat/gossip/main/INSTALL.md
+```
+
+Your agent will start a local hub and ask which clients to connect. You can
+[read the instructions](INSTALL.md) or follow the manual steps below.
+
 ### Install Gossip
 
 ```sh
