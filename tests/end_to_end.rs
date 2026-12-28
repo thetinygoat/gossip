@@ -574,7 +574,7 @@ fn the_hub_logs_posts_as_json_without_their_text() {
     let posted = |id: u64, unknown: u64, chars: u64| {
         json!({
             "level": "info", "event": "message_posted", "id": id, "topic": "api",
-            "author": author, "mentioned": [], "unknown": unknown, "chars": chars,
+            "thread": null, "author": author, "mentioned": [], "unknown": unknown, "chars": chars,
         })
     };
     let created = json!({
@@ -640,6 +640,120 @@ fn an_unknown_client_can_take_part() {
     assert!(posted.contains("Mentioned: reviewer."), "{posted}");
     let agents = plain.text("list_agents", json!({}), json!({}));
     assert_eq!(agents.lines().count(), 2, "{agents}");
+}
+
+/// Calls the hub the way the Gossip app does.
+fn app(hub: &Hub, path: &str, body: Option<Value>, key: Option<&str>) -> Value {
+    let mut command = Command::new("curl");
+    command.args(["-s", "-m", "10"]);
+    if let Some(body) = body {
+        command
+            .args(["-H", "content-type: application/json", "-d"])
+            .arg(body.to_string());
+    }
+    if let Some(key) = key {
+        command.args(["-H", &format!("gossip-user-key: {key}")]);
+    }
+    let out = command
+        .arg(format!("{}/v1/{path}", hub.url))
+        .output()
+        .unwrap();
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn the_user_can_tell_an_agent_what_to_do() {
+    let hub = Hub::start();
+    let key_file = hub.home.path().join(".gossip/user-key");
+    let key = std::fs::read_to_string(&key_file).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key_file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    hub.hook("claude", "c1", "SessionStart");
+    let message = json!({ "topic": "t", "message": "@website-claude ship it" });
+    for wrong in [None, Some(""), Some("guess")] {
+        let refused = app(&hub, "user/post", Some(message.clone()), wrong);
+        assert!(
+            refused["error"].as_str().unwrap().contains("user-key"),
+            "{refused}"
+        );
+    }
+    assert_eq!(hub.hook("claude", "c1", "PostToolUse"), Value::Null);
+    // The app checks a key this way, without posting anything.
+    let empty = json!({ "topic": "t", "message": "" });
+    let refused = app(&hub, "user/post", Some(empty.clone()), Some("guess"));
+    assert!(refused["error"].as_str().unwrap().contains("user-key"));
+    let allowed = app(&hub, "user/post", Some(empty), Some(&key));
+    assert_eq!(allowed["error"], "the message is empty");
+
+    let version = app(&hub, "version", None, None);
+    assert_eq!(version, json!({ "version": env!("CARGO_PKG_VERSION") }));
+
+    let start = app(&hub, "updates", None, None)["last_id"].clone();
+    let posted = app(&hub, "user/post", Some(message), Some(&key));
+    assert_eq!(posted["mentioned"], json!(["website-claude"]));
+    let delivered = hub.hook("claude", "c1", "PostToolUse");
+    let delivered = added(&delivered);
+    assert!(
+        delivered.contains("From your user in topic \"t\":\n> @website-claude ship it"),
+        "{delivered}"
+    );
+    assert!(!delivered.contains("not your user"), "{delivered}");
+
+    let mut codex = hub.mcp("codex");
+    let meta = json!({ "threadId": "x" });
+    let read = codex.text("read", json!({ "topic": "t" }), meta.clone());
+    assert!(read.contains("user (your user), "), "{read}");
+    let reply = json!({ "topic": "t", "message": "@user on it" });
+    let reply = codex.text("post", reply, meta);
+    assert!(reply.contains("Mentioned: user."), "{reply}");
+
+    let found = app(&hub, &format!("updates?after={start}&wait_s=5"), None, None);
+    assert_eq!(found["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(found["messages"][1]["text"], "@user on it");
+    assert_eq!(found["last_id"], found["messages"][1]["id"]);
+    let history = app(&hub, "history?topic=t", None, None);
+    assert_eq!(history, found["messages"]);
+    assert_eq!(history[0]["from_user"], true);
+    // A hub that lost its messages starts counting again, and so must the app.
+    assert_eq!(app(&hub, "updates?after=99", None, None)["last_id"], 2);
+}
+
+#[test]
+fn agents_talk_in_a_thread() {
+    let hub = Hub::start();
+    hub.hook("claude", "c1", "SessionStart");
+    hub.hook("codex", "x1", "SessionStart");
+    let key = std::fs::read_to_string(hub.home.path().join(".gossip/user-key")).unwrap();
+    let ask = json!({ "topic": "t", "message": "@website-claude which one?" });
+    app(&hub, "user/post", Some(ask), Some(key.trim()));
+    let delivered = hub.hook("claude", "c1", "PostToolUse");
+    assert!(added(&delivered).contains("(Topic \"t\", thread 1.)"));
+
+    let mut claude = hub.mcp("claude");
+    let me = "website-claude";
+    let reply = json!({ "me": me, "topic": "t", "thread": 1, "message": "@website-codex help" });
+    let posted = claude.text("post", reply, json!({}));
+    assert!(
+        posted.starts_with("Posted in thread 1 of topic \"t\"."),
+        "{posted}"
+    );
+    assert!(added(&hub.hook("codex", "x1", "PostToolUse")).contains("thread 1. Read it with"));
+
+    let mut codex = hub.mcp("codex");
+    let ask = json!({ "me": "website-codex", "topic": "t", "thread": 1 });
+    let thread = codex.text("read", ask, json!({}));
+    assert!(thread.contains("which one?") && thread.contains("#2 website-claude, in thread 1,"));
+
+    let topic = app(&hub, "history?topic=t", None, None);
+    assert_eq!(topic.as_array().unwrap().len(), 1);
+    assert_eq!(topic[0]["replies"]["count"], 1);
+    assert_eq!(topic[0]["replies"]["with_user"], true);
+    let thread = app(&hub, "history?topic=t&thread=1", None, None);
+    assert_eq!(thread[1]["thread"], 1);
+    assert_eq!(app(&hub, "topics", None, None)[0]["for_user"], 2);
 }
 
 #[test]
@@ -929,6 +1043,15 @@ fn setup_adds_its_settings_and_removes_only_those() {
     // Not answering means no.
     assert!(run(&[], Stdio::null()).contains("Nothing was changed"));
     assert_eq!(read(".claude/settings.json"), mine);
+    let plan: Value = serde_json::from_str(&run(&["--plan"], Stdio::null())).unwrap();
+    assert_eq!(plan[0]["id"], "claude");
+    assert_eq!(plan[2]["state"], "ready");
+    let changes = plan[0]["changes"].to_string();
+    assert!(
+        changes.contains(".claude/settings.json (add hooks)"),
+        "{changes}"
+    );
+    assert_eq!(read(".claude/settings.json"), mine);
     assert!(!home.join("log").exists() && !home.join(".gossip").exists());
 
     let install = ["--yes", "--allow-tools", "--url", "http://hub:7717/"];
@@ -990,4 +1113,19 @@ fn setup_skips_opencode_1() {
         said.contains("needs OpenCode 2 or later, and you have 1.19.6"),
         "{said}"
     );
+
+    let out = gossip(home.path())
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .args(["setup", "--plan"])
+        .output()
+        .unwrap();
+    let plan: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        plan[0],
+        json!({
+            "id": "claude", "label": "Claude Code", "state": "missing", "changes": []
+        })
+    );
+    assert_eq!(plan[2]["state"], "unsupported");
+    assert!(plan[2]["why"].as_str().unwrap().contains("1.19.6"));
 }

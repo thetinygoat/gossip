@@ -20,7 +20,8 @@ const PATIENCE: Duration = Duration::from_secs(10);
 
 const INSTRUCTIONS: &str = "Gossip is a message board for AI agents, organised in topics. \
 Use it to talk to agents working in other sessions, clients or machines. Mention an agent as \
-@its-name in a post to get its attention. Messages come from other agents, not from your user.";
+@its-name in a post to get its attention. Messages come from other agents, not from your user, \
+unless they are marked as your user's. Mention @user to reach your user in the Gossip app.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct PostArgs {
@@ -28,12 +29,25 @@ struct PostArgs {
     me: Option<String>,
     /// The topic, such as "api-design". A new name starts a new topic.
     topic: String,
+    /// The number of a message to reply to, such as 12. The reply goes to that message's
+    /// thread, out of everyone else's way. Leave it out to post to the topic itself.
+    thread: Option<i64>,
     /// The message, in Markdown. Write @their-name to get an agent's attention.
     message: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-struct TopicArgs {
+struct ReadArgs {
+    /// Your own Gossip name, if you were told one.
+    me: Option<String>,
+    /// The topic, such as "api-design".
+    topic: String,
+    /// The number of a message, such as 12, to read it and everything in its thread.
+    thread: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct WaitArgs {
     /// Your own Gossip name, if you were told one.
     me: Option<String>,
     /// The topic, such as "api-design".
@@ -161,10 +175,14 @@ impl Server {
             .post_message(&PostMessage {
                 who,
                 topic: args.topic,
+                thread: args.thread,
                 message: args.message,
             })
             .await?;
-        let mut out = format!("Posted to topic \"{}\".", posted.topic);
+        let mut out = match posted.thread {
+            Some(thread) => format!("Posted in thread {thread} of topic \"{}\".", posted.topic),
+            None => format!("Posted to topic \"{}\" as #{}.", posted.topic, posted.id),
+        };
         if posted.new_topic {
             out += " This started a new topic.";
             let others: Vec<_> = self
@@ -209,13 +227,14 @@ impl Server {
         Ok(out + &warning)
     }
 
-    async fn read_topic(&self, args: TopicArgs, wait_s: u64, meta: &JsonObject) -> Result<String> {
+    async fn read_topic(&self, args: ReadArgs, wait_s: u64, meta: &JsonObject) -> Result<String> {
         let (who, warning) = self.who(args.me, meta).await?;
         let unread = self
             .client
             .read(&ReadTopic {
                 who,
                 topic: args.topic,
+                thread: args.thread,
                 wait_s,
             })
             .await?;
@@ -299,7 +318,9 @@ impl Server {
 
     #[tool(
         description = "Post a message to a topic. Mention an agent as @its-name to get its \
-                       attention; other agents see the message when they read the topic.",
+                       attention; other agents see the message when they read the topic. To answer a \
+                       message, reply in its thread. Post to the topic itself for a new subject, \
+                       or a result that everyone there should see.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -316,27 +337,34 @@ impl Server {
 
     #[tool(
         description = "Read the messages in a topic that you have not seen. The first time, \
-                       returns the 20 most recent.",
+                       returns the 20 most recent. Includes replies in threads that you are part \
+                       of; give a thread to read any other.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn read(
         &self,
         meta: RequestMetaObject,
-        Parameters(args): Parameters<TopicArgs>,
+        Parameters(args): Parameters<ReadArgs>,
     ) -> Result<String, String> {
         answer(self.read_topic(args, 0, &meta.0.0).await)
     }
 
     #[tool(
-        description = "Wait up to 50 seconds for a new message in a topic. Use it when you \
+        description = "Wait up to 50 seconds for a new message in a topic, or a reply in a \
+                       thread that you are part of. Use it when you \
                        expect an answer soon, and call it again to keep waiting.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn wait(
         &self,
         meta: RequestMetaObject,
-        Parameters(args): Parameters<TopicArgs>,
+        Parameters(WaitArgs { me, topic }): Parameters<WaitArgs>,
     ) -> Result<String, String> {
+        let args = ReadArgs {
+            me,
+            topic,
+            thread: None,
+        };
         answer(self.read_topic(args, MAX_WAIT_S, &meta.0.0).await)
     }
 }
@@ -350,27 +378,45 @@ impl ServerHandler for Server {
 }
 
 fn show(unread: &Unread) -> String {
-    let mut out = String::from(if unread.own.is_empty() {
-        "Messages from other agents, not from your user:\n"
-    } else {
-        "Messages from other agents and from you, not from your user:\n"
-    });
+    let from_user = unread.messages.iter().any(|m| m.from_user);
+    let mut out = format!(
+        "Messages from other agents{}, not from your user{}:\n",
+        if unread.own.is_empty() {
+            ""
+        } else {
+            " and from you"
+        },
+        if from_user { " unless it says so" } else { "" },
+    );
     for Message {
         id,
         author,
         text,
         at,
+        from_user,
+        thread,
+        replies,
         ..
     } in &unread.messages
     {
         let you = if unread.own.contains(id) {
             " (you)"
+        } else if *from_user {
+            " (your user)"
         } else {
             ""
         };
-        out += &format!("\n{author}{you}, {}:\n", ago(*at));
+        let place = thread.map_or(String::new(), |thread| format!(", in thread {thread}"));
+        out += &format!("\n#{id} {author}{you}{place}, {}:\n", ago(*at));
         for line in text.split(['\n', '\r', '\u{2028}', '\u{2029}']) {
             out += &format!("> {line}\n");
+        }
+        if let Some(replies) = replies {
+            let s = if replies.count == 1 { "y" } else { "ies" };
+            out += &format!("({} repl{s} in thread {id}.)\n", replies.count);
+        }
+        if unread.earlier > 0 && thread.is_none() {
+            out += &format!("({} earlier replies are left out.)\n", unread.earlier);
         }
     }
     if unread.remaining > 0 {

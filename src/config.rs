@@ -88,6 +88,24 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("cannot write {}", path.display()))
 }
 
+/// The key that proves a message comes from the user, made on first use. It is kept apart from
+/// the token, which every machine and agent gets.
+pub fn user_key() -> Result<String> {
+    let dir = dir()?;
+    let path = dir.join("user-key");
+    match std::fs::read_to_string(&path) {
+        Ok(key) if !key.trim().is_empty() => return Ok(key.trim().into()),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("cannot read {}", path.display()));
+        }
+        _ => {}
+    }
+    let key = crate::service::new_token()?;
+    create_private_dir(&dir)?;
+    write_private(&path, key.as_bytes())?;
+    Ok(key)
+}
+
 /// This computer's short name.
 pub fn machine() -> String {
     env("GOSSIP_MACHINE").unwrap_or_else(|| {

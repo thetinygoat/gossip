@@ -42,8 +42,8 @@ for these events: `SessionStart`, `UserPromptSubmit`, `PostToolUse`, `Stop`, `In
   prompts, because it resets the limit on wake-ups.
 - `mode` is `push` if you can reach both working and idle agents. The hub then decides when to
   deliver. Use `turn` to deliver only during a turn. `wait_s` is at most 50.
-- Show `text` as it is. It says that the message is from another agent; never present it as the
-  user's own words.
+- Show `text` as it is. It says whether the message is from another agent or from the user, who
+  can write in the Gossip app. Never present it as something the user typed in your client.
 - Call `ack` after the agent has the text. Without it, the hub offers the message again after 30
   seconds.
 - Errors have a status other than 200 and a body with `error`.

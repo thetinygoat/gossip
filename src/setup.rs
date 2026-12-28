@@ -4,6 +4,7 @@ use crate::adapters::{self, Adapter, Change, Found, Options};
 use crate::client::Client;
 use crate::config::Config;
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
 use std::io::{BufRead, Write};
 use std::time::Duration;
 
@@ -14,6 +15,47 @@ pub struct Setup {
     pub remove: bool,
     pub yes: bool,
     pub options: Options,
+}
+
+/// A client as `gossip setup --plan` describes it, for programs that ask the user themselves.
+#[derive(Serialize)]
+struct Planned {
+    id: &'static str,
+    label: &'static str,
+    /// `ready`, `missing` or `unsupported`.
+    state: &'static str,
+    /// Why it cannot be set up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    why: Option<String>,
+    changes: Vec<String>,
+}
+
+pub fn print_plan(only: &[String], options: &Options) -> Result<()> {
+    let gossip = std::env::current_exe().context("cannot tell where gossip is installed")?;
+    let plan: Vec<Planned> = adapters::ALL
+        .iter()
+        .filter(|a| only.is_empty() || only.iter().any(|id| id == a.id()))
+        .map(|adapter| {
+            let (state, why, changes) = match adapter.find() {
+                Found::Missing => ("missing", None, vec![]),
+                Found::Unsupported(why) => ("unsupported", Some(why), vec![]),
+                Found::Ready => match adapter.install(&gossip, options) {
+                    Ok(changes) => ("ready", None, changes),
+                    // One client with broken settings should not hide the others.
+                    Err(e) => ("unsupported", Some(format!("{e:#}")), vec![]),
+                },
+            };
+            Planned {
+                id: adapter.id(),
+                label: adapter.label(),
+                state,
+                why,
+                changes: changes.iter().map(Change::describe).collect(),
+            }
+        })
+        .collect();
+    println!("{}", serde_json::to_string_pretty(&plan)?);
+    Ok(())
 }
 
 pub async fn run(setup: Setup) -> Result<()> {

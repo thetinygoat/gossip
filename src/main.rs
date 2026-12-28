@@ -41,6 +41,9 @@ enum Command {
         /// Don't ask before making changes
         #[arg(long, short)]
         yes: bool,
+        /// Change nothing, and print what setup would do as JSON
+        #[arg(long, conflicts_with_all = ["yes", "remove"])]
+        plan: bool,
     },
     /// The MCP server (agents start this themselves)
     Mcp {
@@ -87,8 +90,12 @@ async fn main() -> Result<()> {
             allow_tools,
             remove,
             yes,
+            plan,
         } => {
             let options = adapters::Options { allow_tools };
+            if plan {
+                return setup::print_plan(&only, &options);
+            }
             setup::run(setup::Setup {
                 url,
                 only,
@@ -130,6 +137,9 @@ async fn serve(options: Serve) -> Result<()> {
     };
     let store = Store::open(&db, wakes_per_hour.into())
         .with_context(|| format!("cannot open {}", db.display()))?;
+    let user_key = config::user_key()
+        .inspect_err(|e| eprintln!("The Gossip app will not be able to post: {e:#}"))
+        .ok();
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("cannot listen on {listen}"))?;
@@ -139,6 +149,6 @@ async fn serve(options: Serve) -> Result<()> {
         listener.local_addr()?,
         db.display()
     );
-    axum::serve(listener, router(Hub::new(store, token))).await?;
+    axum::serve(listener, router(Hub::new(store, token, user_key))).await?;
     Ok(())
 }

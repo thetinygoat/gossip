@@ -322,7 +322,7 @@ fn lingers() -> bool {
 }
 
 /// 64 random hexadecimal digits.
-fn new_token() -> Result<String> {
+pub(crate) fn new_token() -> Result<String> {
     use std::io::Read;
     let mut bytes = [0; 32];
     std::fs::File::open("/dev/urandom")

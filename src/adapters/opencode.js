@@ -105,7 +105,7 @@ export default {
       await ctx.session.synthetic({
         sessionID: session,
         text,
-        description: "Message from another agent (Gossip)",
+        description: "Message from Gossip",
         delivery: "steer",
       })
       await call("ack", { session, ids })

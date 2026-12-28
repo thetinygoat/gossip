@@ -3,10 +3,10 @@
 //! An agent client needs four calls to take part, whatever language its adapter is
 //! written in: `register`, `event`, `inbox` and `ack`. See `docs/adapters.md`.
 
-use crate::store::{Claim, Event, Mode, Posted, Registration, Store, Topic, Unread, Who};
+use crate::store::{Claim, Event, Message, Mode, Posted, Registration, Store, Topic, Unread, Who};
 use crate::{store::Agent, text};
 use anyhow::Result;
-use axum::extract::{Request, State};
+use axum::extract::{Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -23,12 +23,17 @@ use tokio::time::Instant;
 
 /// The longest a request may wait for something to happen.
 pub const MAX_WAIT_S: u64 = 50;
+/// The header that carries the user's key.
+const USER_KEY: &str = "gossip-user-key";
 
 pub struct Hub {
     store: Mutex<Store>,
     /// Changes whenever a waiting request should look again.
     changed: watch::Sender<u64>,
     token: Option<String>,
+    /// Proves that a message comes from the user. Agents share the token, so that is not
+    /// enough. Without a key, nobody can post as the user.
+    user_key: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -59,13 +64,50 @@ pub struct Waiter {
 pub struct PostMessage {
     pub who: Who,
     pub topic: String,
+    /// Reply to this message, instead of posting to the topic itself.
+    #[serde(default)]
+    pub thread: Option<i64>,
     pub message: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PostAsUser {
+    pub topic: String,
+    #[serde(default)]
+    pub thread: Option<i64>,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct History {
+    pub topic: String,
+    /// Only this thread.
+    pub thread: Option<i64>,
+    /// Only messages before this one.
+    pub before: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Follow {
+    /// The `last_id` of the previous answer. Without it, the answer is only a `last_id`.
+    pub after: Option<i64>,
+    #[serde(default)]
+    pub wait_s: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Updates {
+    pub messages: Vec<Message>,
+    pub last_id: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ReadTopic {
     pub who: Who,
     pub topic: String,
+    /// All of this thread, instead of what is new in the topic.
+    #[serde(default)]
+    pub thread: Option<i64>,
     /// Wait up to this long for a message from someone else.
     #[serde(default)]
     pub wait_s: u64,
@@ -188,11 +230,12 @@ fn now() -> i64 {
 }
 
 impl Hub {
-    pub fn new(store: Store, token: Option<String>) -> Arc<Self> {
+    pub fn new(store: Store, token: Option<String>, user_key: Option<String>) -> Arc<Self> {
         Arc::new(Self {
             store: Mutex::new(store),
             changed: watch::Sender::new(0),
             token,
+            user_key,
         })
     }
 
@@ -240,6 +283,10 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/agents", get(agents))
         .route("/v1/post", post(post_message))
         .route("/v1/read", post(read))
+        .route("/v1/history", get(history))
+        .route("/v1/updates", get(updates))
+        .route("/v1/user/post", post(post_as_user))
+        .route("/v1/version", get(version))
         .layer(middleware::from_fn_with_state(hub.clone(), guard))
         .with_state(hub)
 }
@@ -346,6 +393,11 @@ async fn nudges(State(hub): App, Json(ask): Json<Nudges>) -> Reply<Vec<String>> 
     Ok(Json(found.unwrap_or_default()))
 }
 
+/// Lets the app tell when the hub is older than it is.
+async fn version() -> Json<Value> {
+    Json(json!({ "version": env!("CARGO_PKG_VERSION") }))
+}
+
 async fn topics(State(hub): App) -> Reply<Vec<Topic>> {
     Ok(Json(hub.with(|s, _| s.topics())?))
 }
@@ -355,7 +407,31 @@ async fn agents(State(hub): App) -> Reply<Vec<Agent>> {
 }
 
 async fn post_message(State(hub): App, Json(p): Json<PostMessage>) -> Reply<Posted> {
-    let posted = hub.with(|s, now| s.post(&p.who, &p.topic, &p.message, now))?;
+    let posted = hub.with(|s, now| s.reply(&p.who, &p.topic, p.thread, &p.message, now))?;
+    announce(&hub, &posted);
+    Ok(Json(posted))
+}
+
+async fn post_as_user(
+    State(hub): App,
+    headers: HeaderMap,
+    Json(p): Json<PostAsUser>,
+) -> Result<Response, Failure> {
+    let given = headers.get(USER_KEY).and_then(|v| v.to_str().ok());
+    let proven = matches!((given, &hub.user_key), (Some(given), Some(key)) if same(given, key));
+    if !proven {
+        return Ok(fail(
+            StatusCode::FORBIDDEN,
+            "posting as the user needs the key in ~/.gossip/user-key on the hub's machine",
+        ));
+    }
+    let posted = hub.with(|s, now| s.post_as_user(&p.topic, p.thread, &p.message, now))?;
+    announce(&hub, &posted);
+    Ok(Json(posted).into_response())
+}
+
+/// Tells whoever is waiting, and the log, about a new message.
+fn announce(hub: &Hub, posted: &Posted) {
     hub.notify();
     if posted.new_topic {
         log(
@@ -370,16 +446,49 @@ async fn post_message(State(hub): App, Json(p): Json<PostMessage>) -> Reply<Post
         json!({
             "id": posted.id,
             "topic": posted.topic,
+            "thread": posted.thread,
             "author": posted.author,
             "mentioned": posted.mentioned,
             "unknown": posted.unknown.len(),
             "chars": posted.chars,
         }),
     );
-    Ok(Json(posted))
+}
+
+async fn history(State(hub): App, Query(h): Query<History>) -> Reply<Vec<Message>> {
+    Ok(Json(
+        hub.with(|s, _| s.history(&h.topic, h.thread, h.before))?,
+    ))
+}
+
+async fn updates(State(hub): App, Query(f): Query<Follow>) -> Reply<Updates> {
+    let found = match f.after {
+        Some(after) => {
+            hub.until(f.wait_s, |s, _| {
+                let messages = s.updates(after)?;
+                Ok((!messages.is_empty()).then_some(messages))
+            })
+            .await?
+        }
+        None => None,
+    };
+    let messages = found.unwrap_or_default();
+    let last_id = match (messages.last(), f.after) {
+        (Some(last), _) => last.id,
+        // Not the latest id by now: a message may have come in since looking. Only step back
+        // if the messages the caller knows are gone.
+        (None, Some(after)) => after.min(hub.with(|s, _| s.last_id())?),
+        (None, None) => hub.with(|s, _| s.last_id())?,
+    };
+    Ok(Json(Updates { messages, last_id }))
 }
 
 async fn read(State(hub): App, Json(r): Json<ReadTopic>) -> Reply<Unread> {
+    if let Some(thread) = r.thread {
+        return Ok(Json(
+            hub.with(|s, now| s.read_thread(&r.who, &r.topic, thread, now))?,
+        ));
+    }
     let waiting = r.wait_s > 0;
     let found = hub
         .until(r.wait_s, |s, now| {

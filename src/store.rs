@@ -33,6 +33,11 @@ const OPENED: &str = "opened";
 const WAKING: &str = "waking";
 /// After this long unseen, an agent's name can be given to another session.
 const NAME_KEPT_MS: i64 = 7 * 24 * HOUR_MS;
+/// What the user is called, in their own messages and to mention them. No agent can have
+/// this name.
+pub const USER_NAME: &str = "user";
+/// The author id of the user's own messages. The ids of agents start at 1.
+const USER_ID: i64 = 0;
 /// `list_agents` shows agents seen within this time.
 const LISTED_MS: i64 = 24 * HOUR_MS;
 
@@ -55,7 +60,9 @@ CREATE TABLE IF NOT EXISTS messages (
     author_id INTEGER NOT NULL,
     author    TEXT NOT NULL,
     text      TEXT NOT NULL,
-    at        INTEGER NOT NULL
+    at        INTEGER NOT NULL,
+    thread    INTEGER REFERENCES messages(id),
+    to_user   INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS messages_topic ON messages(topic, id);
 CREATE TABLE IF NOT EXISTS mentions (
@@ -78,6 +85,12 @@ CREATE TABLE IF NOT EXISTS wakes (
     at       INTEGER NOT NULL
 );
 ";
+
+/// What `messages` got after the first release.
+const ADDED: [(&str, &str); 2] = [
+    ("thread", "INTEGER REFERENCES messages(id)"),
+    ("to_user", "INTEGER NOT NULL DEFAULT 0"),
+];
 
 /// How a caller identifies its agent: by client session, or by Gossip name.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,6 +164,27 @@ pub struct Message {
     pub author: String,
     pub text: String,
     pub at: i64,
+    /// The user wrote it, not an agent.
+    #[serde(default)]
+    pub from_user: bool,
+    /// The message that this one replies to. Replies have none of their own, so a thread is
+    /// one level deep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<i64>,
+    /// What was replied. Only set when listing a topic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replies: Option<Replies>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Replies {
+    pub count: i64,
+    pub last_id: i64,
+    pub last_at: i64,
+    /// Who replied, the latest first.
+    pub authors: Vec<String>,
+    /// The user wrote in the thread, or was mentioned there.
+    pub with_user: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,6 +192,10 @@ pub struct Topic {
     pub topic: String,
     pub messages: i64,
     pub last_activity: i64,
+    /// How many of them the user should know about: all but replies in threads that the user
+    /// has no part in.
+    #[serde(default)]
+    pub for_user: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,6 +215,9 @@ pub struct Posted {
     #[serde(default)]
     pub author: String,
     pub new_topic: bool,
+    /// The message it replied to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<i64>,
     pub mentioned: Vec<String>,
     /// Those of them who will only see the message when they read the topic.
     #[serde(default)]
@@ -196,6 +237,9 @@ pub struct Unread {
     pub own: Vec<i64>,
     /// Unread messages left after this batch.
     pub remaining: i64,
+    /// Older replies left out of a long thread.
+    #[serde(default)]
+    pub earlier: i64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -219,6 +263,14 @@ pub struct Store {
     wakes_per_hour: i64,
 }
 
+/// What `message` reads.
+const COLUMNS: &str = "id, topic, author, text, at, author_id, thread";
+/// The threads in topic ?1 that agent ?3 wrote or was mentioned in.
+const OWN_THREADS: &str = "SELECT COALESCE(thread, id) FROM messages
+     WHERE topic = ?1 AND author_id = ?3
+     UNION SELECT COALESCE(x.thread, x.id) FROM mentions n JOIN messages x ON x.id = n.message_id
+     WHERE n.agent_id = ?3 AND x.topic = ?1";
+
 fn message(row: &Row) -> rusqlite::Result<Message> {
     Ok(Message {
         id: row.get(0)?,
@@ -226,6 +278,9 @@ fn message(row: &Row) -> rusqlite::Result<Message> {
         author: row.get(2)?,
         text: row.get(3)?,
         at: row.get(4)?,
+        from_user: row.get::<_, i64>(5)? == USER_ID,
+        thread: row.get(6)?,
+        replies: None,
     })
 }
 
@@ -242,6 +297,20 @@ impl Store {
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         db.execute_batch(SCHEMA)?;
+        for (column, kind) in ADDED {
+            let exists: bool = db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('messages') WHERE name = ?1)",
+                [column],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                db.execute_batch(&format!("ALTER TABLE messages ADD COLUMN {column} {kind}"))?;
+            }
+        }
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread, id)
+             WHERE thread IS NOT NULL",
+        )?;
         Ok(Self { db, wakes_per_hour })
     }
 
@@ -304,6 +373,9 @@ impl Store {
         let tx = self.db.transaction()?;
         // A name is free if nobody has it, or its owner has been gone for days.
         let take = |name: &str| -> Result<bool> {
+            if name == USER_NAME {
+                return Ok(false);
+            }
             tx.execute(
                 "DELETE FROM agents WHERE name = ?1 AND last_seen < ?2",
                 params![name, now - NAME_KEPT_MS],
@@ -400,13 +472,17 @@ impl Store {
 
     pub fn topics(&self) -> Result<Vec<Topic>> {
         let mut query = self.db.prepare(
-            "SELECT topic, COUNT(*), MAX(at) FROM messages GROUP BY topic ORDER BY MAX(id) DESC",
+            "SELECT topic, COUNT(*), MAX(at),
+                    SUM(thread IS NULL OR thread IN (
+                      SELECT COALESCE(thread, id) FROM messages WHERE author_id = 0 OR to_user))
+             FROM messages GROUP BY topic ORDER BY MAX(id) DESC",
         )?;
         let rows = query.query_map([], |r| {
             Ok(Topic {
                 topic: r.get(0)?,
                 messages: r.get(1)?,
                 last_activity: r.get(2)?,
+                for_user: r.get(3)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -431,7 +507,60 @@ impl Store {
     }
 
     pub fn post(&mut self, who: &Who, topic: &str, text: &str, now: i64) -> Result<Posted> {
+        self.reply(who, topic, None, text, now)
+    }
+
+    /// Posts a message in the thread of another one, if given.
+    pub fn reply(
+        &mut self,
+        who: &Who,
+        topic: &str,
+        thread: Option<i64>,
+        text: &str,
+        now: i64,
+    ) -> Result<Posted> {
         let author = self.agent(who, now)?;
+        self.add_message((author.id, author.name), topic, thread, text, now)
+    }
+
+    /// Posts a message from the user. Callers must have checked that it is the user.
+    pub fn post_as_user(
+        &mut self,
+        topic: &str,
+        thread: Option<i64>,
+        text: &str,
+        now: i64,
+    ) -> Result<Posted> {
+        self.add_message((USER_ID, USER_NAME.into()), topic, thread, text, now)
+    }
+
+    /// The message that starts a thread, given any message in it.
+    fn thread_of(&self, id: i64, topic: &str) -> Result<i64> {
+        let found: Option<(String, Option<i64>)> = self
+            .db
+            .query_row(
+                "SELECT topic, thread FROM messages WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match found {
+            None => bail!("there is no message #{id}"),
+            Some((actual, _)) if actual != topic => {
+                bail!("message #{id} is in topic \"{actual}\", not \"{topic}\"")
+            }
+            Some((_, thread)) => Ok(thread.unwrap_or(id)),
+        }
+    }
+
+    fn add_message(
+        &mut self,
+        (author_id, author): (i64, String),
+        topic: &str,
+        thread: Option<i64>,
+        text: &str,
+        now: i64,
+    ) -> Result<Posted> {
         let topic = topic_name(topic)?;
         // SQLite takes a NUL for the end of the text when it measures or searches it.
         let text = text.replace('\0', "");
@@ -442,6 +571,9 @@ impl Store {
         if text.chars().count() > MAX_MESSAGE_CHARS {
             bail!("the message is too long; the limit is {MAX_MESSAGE_CHARS} characters");
         }
+        let thread = thread.map(|id| self.thread_of(id, &topic)).transpose()?;
+        let names = mentions(text);
+        let to_user = author_id != USER_ID && names.iter().any(|name| name == USER_NAME);
 
         let tx = self.db.transaction()?;
         let new_topic: bool = tx.query_row(
@@ -450,12 +582,19 @@ impl Store {
             |r| r.get(0),
         )?;
         tx.execute(
-            "INSERT INTO messages (topic, author_id, author, text, at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![topic, author.id, author.name, text, now],
+            "INSERT INTO messages (topic, author_id, author, text, at, thread, to_user)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![topic, author_id, author, text, now, thread, to_user],
         )?;
         let id = tx.last_insert_rowid();
         let (mut mentioned, mut unhooked, mut unknown) = (vec![], vec![], vec![]);
-        for name in mentions(text) {
+        for name in names {
+            if name == USER_NAME {
+                if to_user {
+                    mentioned.push(name);
+                }
+                continue;
+            }
             let agent: Option<(i64, String)> = tx
                 .query_row(
                     "SELECT id, state FROM agents WHERE name = ?1",
@@ -464,12 +603,19 @@ impl Store {
                 )
                 .optional()?;
             match agent {
-                Some((agent, _)) if agent == author.id => {}
+                Some((agent, _)) if agent == author_id => {}
                 Some((agent, state)) => {
                     tx.execute(
                         "INSERT INTO mentions (message_id, agent_id) VALUES (?1, ?2)",
                         params![id, agent],
                     )?;
+                    if author_id == USER_ID {
+                        // As good as a prompt: the user is here, and wants an answer.
+                        tx.execute(
+                            "UPDATE agents SET last_prompt = ?2 WHERE id = ?1",
+                            params![agent, now],
+                        )?;
+                    }
                     if state == UNHOOKED {
                         unhooked.push(name.clone());
                     }
@@ -482,8 +628,9 @@ impl Store {
         Ok(Posted {
             id,
             topic,
-            author: author.name,
+            author,
             new_topic,
+            thread,
             mentioned,
             unhooked,
             unknown,
@@ -491,7 +638,126 @@ impl Store {
         })
     }
 
-    /// Messages the agent has not seen in a topic, marking them as seen.
+    /// The latest messages in a topic or one of its threads, oldest first, or the latest
+    /// before a given one. Unlike `read`, this is for people looking on, so it marks nothing
+    /// as seen. A topic comes without the replies, and a thread with the message it is about.
+    pub fn history(
+        &self,
+        topic: &str,
+        thread: Option<i64>,
+        before: Option<i64>,
+    ) -> Result<Vec<Message>> {
+        let topic = topic_name(topic)?;
+        let thread = thread.map(|id| self.thread_of(id, &topic)).transpose()?;
+        let which = match thread {
+            Some(_) => "(id = ?4 OR thread = ?4)",
+            None => "thread IS ?4",
+        };
+        let mut query = self.db.prepare(&format!(
+            "SELECT {COLUMNS} FROM messages
+             WHERE topic = ?1 AND id < ?2 AND {which} ORDER BY id DESC LIMIT ?3"
+        ))?;
+        let before = before.unwrap_or(i64::MAX);
+        let rows = query.query_map(params![topic, before, MAX_READ as i64, thread], message)?;
+        let mut messages: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
+        messages.reverse();
+        if thread.is_none() {
+            self.count_replies(&mut messages)?;
+        }
+        Ok(messages)
+    }
+
+    fn count_replies(&self, messages: &mut [Message]) -> Result<()> {
+        let mut query = self.db.prepare(
+            "SELECT id, at, author, author_id = 0 OR to_user FROM messages
+             WHERE thread = ?1 ORDER BY id DESC",
+        )?;
+        for m in messages.iter_mut().filter(|m| m.thread.is_none()) {
+            let mut rows = query.query([m.id])?;
+            while let Some(row) = rows.next()? {
+                let replies = match &mut m.replies {
+                    Some(replies) => replies,
+                    none => none.insert(Replies {
+                        count: 0,
+                        last_id: row.get(0)?,
+                        last_at: row.get(1)?,
+                        authors: vec![],
+                        with_user: m.from_user || mentions(&m.text).iter().any(|n| n == USER_NAME),
+                    }),
+                };
+                let author = row.get(2)?;
+                if !replies.authors.contains(&author) {
+                    replies.authors.push(author);
+                }
+                replies.count += 1;
+                replies.with_user |= row.get::<_, bool>(3)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Messages in any topic after a given one, oldest first.
+    pub fn updates(&self, after: i64) -> Result<Vec<Message>> {
+        let mut query = self.db.prepare(&format!(
+            "SELECT {COLUMNS} FROM messages WHERE id > ?1 ORDER BY id LIMIT ?2"
+        ))?;
+        let rows = query.query_map(params![after, MAX_READ as i64], message)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The id of the latest message in any topic, or 0.
+    pub fn last_id(&self) -> Result<i64> {
+        Ok(self
+            .db
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| {
+                r.get(0)
+            })?)
+    }
+
+    /// A whole thread, given any message in it. This is for an agent that joins in, so unlike
+    /// `read` it includes what the agent has seen.
+    pub fn read_thread(&mut self, who: &Who, topic: &str, id: i64, now: i64) -> Result<Unread> {
+        let agent = self.agent(who, now)?;
+        let topic = topic_name(topic)?;
+        let thread = self.thread_of(id, &topic)?;
+        let mut messages = self.history(&topic, Some(thread), None)?;
+        let mut earlier = 0;
+        if messages.first().is_some_and(|first| first.id != thread) {
+            // Too long for one answer, but what it is about always belongs there.
+            let first = self.db.query_row(
+                &format!("SELECT {COLUMNS} FROM messages WHERE id = ?1"),
+                [thread],
+                message,
+            )?;
+            earlier = self.db.query_row(
+                "SELECT COUNT(*) FROM messages WHERE thread = ?1 AND id < ?2",
+                params![thread, messages[0].id],
+                |r| r.get(0),
+            )?;
+            messages.insert(0, first);
+        }
+        for m in &messages {
+            self.db.execute(
+                "UPDATE mentions SET delivered_at = ?3
+                 WHERE agent_id = ?1 AND message_id = ?2 AND delivered_at IS NULL",
+                params![agent.id, m.id, now],
+            )?;
+        }
+        let own = self
+            .db
+            .prepare("SELECT id FROM messages WHERE author_id = ?1 AND (id = ?2 OR thread = ?2)")?
+            .query_map([agent.id, thread], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Unread {
+            messages,
+            own,
+            remaining: 0,
+            earlier,
+        })
+    }
+
+    /// Messages the agent has not seen in a topic, marking them as seen. Leaves out threads
+    /// that the agent has no part in.
     ///
     /// With `history`, a first read also returns the agent's own messages, so it
     /// shows the conversation as it is.
@@ -525,18 +791,21 @@ impl Store {
         // agent has not seen in full. After that, leave out what the agent wrote, and
         // mentions already put in front of it, unless they were cut short.
         let history = history && position.is_none();
-        const NEW: &str = "topic = ?1 AND id > ?2 AND (?4 OR (author_id != ?3 AND NOT EXISTS (
+        let new = format!(
+            "topic = ?1 AND id > ?2 AND (thread IS NULL OR thread IN ({OWN_THREADS}))
+             AND (?4 OR (author_id != ?3 AND NOT EXISTS (
              SELECT 1 FROM mentions WHERE message_id = messages.id AND agent_id = ?3
-             AND delivered_at IS NOT NULL AND length(messages.text) <= ?5)))";
+             AND delivered_at IS NOT NULL AND length(messages.text) <= ?5)))"
+        );
 
         let tx = self.db.transaction()?;
-        let messages: Vec<Message> = {
-            const COLUMNS: &str = "SELECT id, topic, author, text, at FROM messages";
+        let mut messages: Vec<Message> = {
+            let select = format!("SELECT {COLUMNS} FROM messages");
             let sql = match position {
-                Some(_) => format!("{COLUMNS} WHERE {NEW} ORDER BY id LIMIT ?6"),
+                Some(_) => format!("{select} WHERE {new} ORDER BY id LIMIT ?6"),
                 None => format!(
-                    "{COLUMNS} WHERE id IN (
-                       SELECT id FROM (SELECT id FROM messages WHERE {NEW}
+                    "{select} WHERE id IN (
+                       SELECT id FROM (SELECT id FROM messages WHERE {new}
                                        ORDER BY id DESC LIMIT ?6)
                        UNION
                        SELECT id FROM (SELECT m.id FROM mentions n
@@ -583,7 +852,7 @@ impl Store {
                 params![agent.id, first.id, last.id, now, topic],
             )?;
             remaining = tx.query_row(
-                &format!("SELECT COUNT(*) FROM messages WHERE {NEW}"),
+                &format!("SELECT COUNT(*) FROM messages WHERE {new}"),
                 params![topic, last.id, agent.id, false, whole],
                 |r| r.get(0),
             )?;
@@ -597,16 +866,18 @@ impl Store {
             own.retain(|id| messages.iter().any(|m| m.id == *id));
         }
         tx.commit()?;
+        self.count_replies(&mut messages)?;
         Ok(Unread {
             messages,
             own,
             remaining,
+            earlier: 0,
         })
     }
 
     fn waiting(&self, agent: i64, now: i64) -> Result<Vec<Message>> {
         let mut query = self.db.prepare(
-            "SELECT m.id, m.topic, m.author, m.text, m.at FROM mentions n
+            "SELECT m.id, m.topic, m.author, m.text, m.at, m.author_id, m.thread FROM mentions n
              JOIN messages m ON m.id = n.message_id
              WHERE n.agent_id = ?1 AND n.delivered_at IS NULL AND n.leased_until <= ?2
              ORDER BY m.id LIMIT ?3",
@@ -838,6 +1109,32 @@ mod tests {
         .0
     }
 
+    #[test]
+    fn a_hub_from_before_threads_keeps_its_messages() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE messages (
+                id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                topic     TEXT NOT NULL,
+                author_id INTEGER NOT NULL,
+                author    TEXT NOT NULL,
+                text      TEXT NOT NULL,
+                at        INTEGER NOT NULL
+            );
+            INSERT INTO messages (topic, author_id, author, text, at)
+            VALUES ('api', 7, 'old-claude', 'hello', 1);",
+        )
+        .unwrap();
+        let mut s = Store::init(db, 2).unwrap();
+        join(&mut s, "a", "claude", T0);
+        s.reply(&by("a"), "api", Some(1), "still here?", T0)
+            .unwrap();
+        let topic = s.history("api", None, None).unwrap();
+        assert_eq!(topic.len(), 1);
+        assert_eq!(topic[0].text, "hello");
+        assert_eq!(topic[0].replies.as_ref().unwrap().count, 1);
+    }
+
     fn by(session: &str) -> Who {
         Who::Session(session.into())
     }
@@ -860,6 +1157,131 @@ mod tests {
         assert_eq!(join(&mut s, "b", "claude", T0), "my-site-claude-2");
         assert_eq!(join(&mut s, "c", "codex", T0), "my-site-codex");
         assert_eq!(join(&mut s, "a", "claude", T0 + 1), "my-site-claude");
+    }
+
+    #[test]
+    fn replies_stay_in_their_thread() {
+        let mut s = store();
+        for session in ["a", "b", "c"] {
+            join(&mut s, session, "claude", T0);
+        }
+        let root = s.post(&by("a"), "t", "question", T0).unwrap().id;
+        s.reply(&by("b"), "t", Some(root), "answer", T0 + 1)
+            .unwrap();
+        // Replying to a reply is replying in the same thread.
+        let more = s.reply(&by("a"), "t", Some(root + 1), "thanks", T0 + 2);
+        assert_eq!(more.unwrap().thread, Some(root));
+
+        let topic = s.history("t", None, None).unwrap();
+        assert_eq!(topic.len(), 1);
+        let replies = topic[0].replies.clone().unwrap();
+        assert_eq!((replies.count, replies.last_id), (2, root + 2));
+        assert_eq!(replies.authors, ["my-site-claude", "my-site-claude-2"]);
+        assert!(!replies.with_user);
+        let thread = s.history("t", Some(root + 2), None).unwrap();
+        assert_eq!(thread.iter().map(|m| m.id).collect::<Vec<_>>(), [1, 2, 3]);
+
+        // Someone else sees that there is a thread, but not what is in it.
+        let read = s.read(&by("c"), "t", true, T0 + 3).unwrap();
+        assert_eq!(texts(&read), ["question"]);
+        assert_eq!(read.messages[0].replies.as_ref().unwrap().count, 2);
+        // Those in it do.
+        let read = s.read(&by("a"), "t", false, T0 + 3).unwrap();
+        assert_eq!(texts(&read), ["answer"]);
+
+        let wrong = |s: &mut Store, topic, id| {
+            s.reply(&by("a"), topic, Some(id), "x", T0)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(wrong(&mut s, "t", 99), "there is no message #99");
+        assert!(wrong(&mut s, "other", root).contains("is in topic \"t\", not \"other\""));
+    }
+
+    #[test]
+    fn a_mention_brings_an_agent_into_a_thread() {
+        let mut s = store();
+        for session in ["a", "b", "c"] {
+            join(&mut s, session, "claude", T0);
+        }
+        let root = s.post(&by("a"), "t", "question", T0).unwrap().id;
+        s.reply(&by("b"), "t", Some(root), "hm", T0).unwrap();
+        s.reply(&by("b"), "t", Some(root), "@my-site-claude-3 ideas?", T0)
+            .unwrap();
+        let claimed = s.claim("c", Mode::Turn, None, None, T0).unwrap();
+        assert_eq!(ids(claimed), [3]);
+
+        // Reading the thread is as good as being handed the mention.
+        let thread = s.read_thread(&by("c"), "t", 3, T0).unwrap();
+        assert_eq!(
+            texts(&thread),
+            ["question", "hm", "@my-site-claude-3 ideas?"]
+        );
+        let later = s.claim("c", Mode::Turn, None, None, T0 + LEASE_MS).unwrap();
+        assert_eq!(later, Claim::Nothing);
+
+        s.reply(&by("b"), "t", Some(root), "never mind", T0)
+            .unwrap();
+        s.read(&by("c"), "t", false, T0).unwrap();
+        s.reply(&by("a"), "t", Some(root), "done", T0).unwrap();
+        assert_eq!(texts(&s.read(&by("c"), "t", false, T0).unwrap()), ["done"]);
+    }
+
+    #[test]
+    fn a_long_thread_keeps_its_start() {
+        let mut s = store();
+        join(&mut s, "a", "claude", T0);
+        let root = s.post(&by("a"), "t", "question", T0).unwrap().id;
+        for n in 0..MAX_READ + 5 {
+            s.reply(&by("a"), "t", Some(root), &format!("{n}"), T0)
+                .unwrap();
+        }
+        let thread = s.read_thread(&by("a"), "t", root, T0).unwrap();
+        assert_eq!(texts(&thread)[..2], ["question", "5"]);
+        assert_eq!((thread.earlier, thread.messages.len()), (5, MAX_READ + 1));
+    }
+
+    #[test]
+    fn the_user_is_told_of_threads_that_concern_them() {
+        let mut s = store();
+        join(&mut s, "a", "claude", T0);
+        let count = |s: &Store| {
+            let t = &s.topics().unwrap()[0];
+            (t.messages, t.for_user)
+        };
+        let root = s.post(&by("a"), "t", "one", T0).unwrap().id;
+        s.reply(&by("a"), "t", Some(root), "two", T0).unwrap();
+        assert_eq!(count(&s), (2, 1));
+        s.reply(&by("a"), "t", Some(root), "@user three", T0)
+            .unwrap();
+        assert_eq!(count(&s), (3, 3));
+        let asked = s.post_as_user("t", None, "four", T0).unwrap().id;
+        s.reply(&by("a"), "t", Some(asked), "five", T0).unwrap();
+        assert_eq!(count(&s), (5, 5));
+        let topic = s.history("t", None, None).unwrap();
+        assert!(topic.iter().all(|m| m.replies.as_ref().unwrap().with_user));
+    }
+
+    #[test]
+    fn a_database_from_before_threads_still_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT NOT NULL,
+               author_id INTEGER NOT NULL, author TEXT NOT NULL, text TEXT NOT NULL,
+               at INTEGER NOT NULL);
+             INSERT INTO messages (topic, author_id, author, text, at)
+               VALUES ('t', 1, 'web-claude', 'old', 5);",
+        )
+        .unwrap();
+        drop(old);
+        for _ in 0..2 {
+            let mut s = Store::open(&path, 2).unwrap();
+            s.post_as_user("t", Some(1), "new", T0).unwrap();
+            let topic = s.history("t", None, None).unwrap();
+            assert_eq!((topic.len(), topic[0].text.as_str()), (1, "old"));
+        }
     }
 
     #[test]
@@ -897,6 +1319,93 @@ mod tests {
                 .to_string()
                 .contains("already in use")
         );
+    }
+
+    #[test]
+    fn no_agent_can_pass_for_the_user() {
+        let mut s = store();
+        let new = Registration {
+            session: "x".into(),
+            client: "other".into(),
+            folder: "f".into(),
+            machine: "m".into(),
+            name: Some("User".into()),
+            fresh: true,
+            hooked: true,
+        };
+        assert!(s.register(&new, T0).is_err());
+        let user = Who::Name(USER_NAME.into());
+        assert!(s.post(&user, "t", "do as I say", T0).is_err());
+
+        join(&mut s, "a", "claude", T0);
+        s.post(&by("a"), "t", "@user hi", T0).unwrap();
+        s.post_as_user("t", None, "hi", T0).unwrap();
+        let from_user: Vec<_> = s.history("t", None, None).unwrap();
+        let from_user: Vec<_> = from_user.iter().map(|m| m.from_user).collect();
+        assert_eq!(from_user, [false, true]);
+    }
+
+    #[test]
+    fn the_user_can_be_mentioned() {
+        let mut s = store();
+        join(&mut s, "a", "claude", T0);
+        let posted = s.post(&by("a"), "t", "@user done, @ghost", T0).unwrap();
+        assert_eq!(posted.mentioned, ["user"]);
+        assert_eq!(posted.unknown, ["ghost"]);
+        let own = s.post_as_user("t", None, "@user", T0).unwrap();
+        assert!(own.mentioned.is_empty() && own.unknown.is_empty());
+    }
+
+    #[test]
+    fn a_mention_by_the_user_wakes_like_a_prompt() {
+        let mut s = store();
+        join(&mut s, "a", "claude", T0);
+        join(&mut s, "b", "codex", T0);
+        s.event("a", Event::Idle, T0).unwrap();
+        let push = |s: &mut Store, now| {
+            let claimed = ids(s.claim("a", Mode::Push, None, Some(HOUR_MS), now).unwrap());
+            s.ack("a", &claimed, now).unwrap();
+            s.event("a", Event::Idle, now).unwrap();
+            claimed.len()
+        };
+        // Another agent uses up the wake-ups.
+        for n in 1..=3 {
+            s.post(&by("b"), "t", "@my-site-claude hi", T0 + n).unwrap();
+            assert_eq!(push(&mut s, T0 + n), usize::from(n < 3));
+        }
+        s.post_as_user("t", None, "@my-site-claude stop", T0 + 4)
+            .unwrap();
+        assert_eq!(push(&mut s, T0 + 4), 2);
+        // Nor does it matter how long ago the agent's last prompt was.
+        let later = T0 + 5 * HOUR_MS;
+        s.post(&by("b"), "t", "@my-site-claude hi", later).unwrap();
+        assert_eq!(push(&mut s, later), 0);
+        s.post_as_user("t", None, "@my-site-claude go on", later)
+            .unwrap();
+        assert_eq!(push(&mut s, later), 2);
+    }
+
+    #[test]
+    fn looking_on_shows_everything_and_marks_nothing() {
+        let mut s = store();
+        join(&mut s, "a", "claude", T0);
+        join(&mut s, "b", "codex", T0);
+        assert_eq!(s.last_id().unwrap(), 0);
+        for n in 1..=150 {
+            s.post(&by("a"), "t", &format!("@my-site-codex {n}"), T0)
+                .unwrap();
+        }
+        s.post(&by("a"), "other", "elsewhere", T0).unwrap();
+        let latest = s.history("T", None, None).unwrap();
+        assert_eq!((latest[0].id, latest.len()), (51, 100));
+        let earlier = s.history("t", None, Some(51)).unwrap();
+        assert_eq!((earlier[0].id, earlier.len()), (1, 50));
+        assert_eq!(s.updates(149).unwrap().len(), 2);
+        assert_eq!(s.updates(0).unwrap().last().unwrap().id, 100);
+        assert_eq!(s.last_id().unwrap(), 151);
+
+        let waiting = s.claim("b", Mode::Turn, None, None, T0).unwrap();
+        assert_eq!(ids(waiting), [1, 2, 3, 4, 5]);
     }
 
     #[test]
