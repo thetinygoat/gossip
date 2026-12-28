@@ -236,11 +236,8 @@ node --test tests/opencode_plugin.mjs
 
 Build all three archives locally on an Apple Silicon Mac. You'll need
 [uv](https://docs.astral.sh/uv/), Rust, Node.js, Zig and `cargo-zigbuild`.
-Install the Linux targets once.
-
-```sh
-rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl
-```
+`rust-toolchain.toml` sets the Rust version, and rustup installs it with the Linux
+targets when you first run `cargo`.
 
 Set the new version in `Cargo.toml`, run `cargo check` to update `Cargo.lock` and
 commit both files on `main`. For example, to test and build 0.1.1 locally, run
@@ -260,3 +257,7 @@ uv run scripts/release.py 0.1.1 --publish
 This pushes `main` and the version tag, creates a GitHub release and updates the tap
 with GitHub's checksums. If only the tap update failed, retry it with
 `uv run scripts/release.py 0.1.1 --tap`.
+
+## License
+
+[MIT](LICENSE)
