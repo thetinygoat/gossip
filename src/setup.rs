@@ -9,6 +9,9 @@ use std::io::{BufRead, Write};
 use std::time::Duration;
 
 pub struct Setup {
+    /// With neither this nor `no_memory`, an earlier choice stays.
+    pub memory: bool,
+    pub no_memory: bool,
     pub url: Option<String>,
     /// Limit setup to these clients.
     pub only: Vec<String>,
@@ -96,6 +99,12 @@ pub async fn run(setup: Setup) -> Result<()> {
             println!("  - {}", change.describe());
         }
     }
+    if setup.memory {
+        println!(
+            "Share memories across sessions with every agent on {}. Only use a trusted hub.",
+            config.url()
+        );
+    }
     println!();
     if !setup.yes && !confirm("Make these changes?")? {
         println!("Nothing was changed.");
@@ -103,7 +112,16 @@ pub async fn run(setup: Setup) -> Result<()> {
     }
 
     if !setup.remove {
+        if setup.memory {
+            config.memory_url = Some(config.url().to_owned());
+        } else if setup.no_memory {
+            config.memory_url = None;
+        }
         config.save()?;
+    } else if setup.only.is_empty() && config.memory_url.is_some() {
+        let mut saved = Config::saved()?;
+        saved.memory_url = None;
+        saved.save()?;
     }
     let mut failed = false;
     for (adapter, changes) in &plan {

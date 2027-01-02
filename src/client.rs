@@ -2,9 +2,10 @@
 
 use crate::config::Config;
 use crate::hub::{
-    Ack, Deliveries, ErrorBody, Inbox, Nudges, PostMessage, ReadTopic, Registered, SessionEvent,
-    Waiter,
+    Ack, Deliveries, ErrorBody, Inbox, MemoryRequest, Nudges, PostMessage, ReadTopic, Registered,
+    SessionEvent, Waiter,
 };
+use crate::memory::{Action, Outcome};
 use crate::store::{Agent, Event, Posted, Registration, Topic, Unread};
 use anyhow::{Context, Result, bail};
 use serde::{Serialize, de::DeserializeOwned};
@@ -127,6 +128,30 @@ impl Client {
 
     pub async fn agents(&self) -> Result<Vec<Agent>> {
         self.get("agents").await
+    }
+
+    pub async fn memory(&self, request: &MemoryRequest) -> Result<Outcome> {
+        self.post("memory", request, 0).await
+    }
+
+    pub async fn user_memory(&self, action: &Action) -> Result<Outcome> {
+        let url = reqwest::Url::parse(&format!("{}/v1/user/memory", self.url))?;
+        if !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) {
+            bail!("manage memory on the hub machine using its local URL");
+        }
+        let key = std::fs::read_to_string(crate::config::dir()?.join("user-key"))
+            .context("cannot read the local hub's user-key")?;
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        self.send(
+            http.post(url)
+                .header("gossip-user-key", key.trim())
+                .json(action),
+            0,
+        )
+        .await
     }
 
     pub async fn post_message(&self, message: &PostMessage) -> Result<Posted> {

@@ -9,6 +9,8 @@ publish = false
 
 [dependencies]
 anyhow = "1.0.105"
+candle-core = "0.11.0"
+fastembed = { version = "8.1.2", default-features = false, features = ["bert-text", "hf-hub-rustls-tls", "fancy-regex"] }
 axum = "0.8.9"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 gethostname = "1.1.0"
@@ -22,3 +24,8 @@ tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "t
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+# On generic ARM64, gemm-f16 needs optimization to inline its FP16 assembly
+# into functions guarded by runtime CPU feature detection, as in release builds.
+[profile.dev.package.gemm-f16]
+opt-level = 3

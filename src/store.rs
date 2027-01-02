@@ -7,6 +7,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+pub mod memory;
+
 /// How many messages a first `read` of a topic returns.
 const FIRST_READ: usize = 20;
 /// The most messages one `read` returns.

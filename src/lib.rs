@@ -4,6 +4,7 @@ pub mod config;
 pub mod hook;
 pub mod hub;
 pub mod mcp;
+pub use store::memory;
 pub mod service;
 pub mod setup;
 pub mod store;
