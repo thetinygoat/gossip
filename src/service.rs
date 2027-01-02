@@ -24,6 +24,12 @@ pub struct Serve {
     /// How often an agent may be kept going without its user
     #[arg(long, default_value_t = 6)]
     pub wakes_per_hour: u32,
+    /// Share persistent memories with all agents that have hub access
+    #[arg(long)]
+    pub memory: bool,
+    /// Download and run BGE locally for semantic memory search
+    #[arg(long, requires = "memory")]
+    pub semantic: bool,
 }
 
 enum Manager {
@@ -116,6 +122,12 @@ pub async fn install(serve: Serve) -> Result<()> {
         "--wakes-per-hour".into(),
         serve.wakes_per_hour.to_string(),
     ];
+    if serve.memory {
+        options.push("--memory".into());
+    }
+    if serve.semantic {
+        options.push("--semantic".into());
+    }
     if let Some(db) = &serve.db {
         options.push("--db".into());
         options.push(std::path::absolute(db)?.to_string_lossy().into_owned());
@@ -205,6 +217,7 @@ async fn wait_for_hub(url: &str, token: Option<String>) -> Result<()> {
     let config = Config {
         url: Some(url.into()),
         token,
+        ..Config::default()
     };
     let hub = Client::new(&config, Duration::from_secs(1))?;
     let started = Instant::now();

@@ -1,3 +1,5 @@
+mod memory_cli;
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use gossip::config::{self, Config};
@@ -19,6 +21,11 @@ struct Cli {
 enum Command {
     /// Run the hub, which stores and passes on messages
     Serve(Serve),
+    /// Inspect and manage memories on this machine's hub
+    Memory {
+        #[command(subcommand)]
+        action: memory_cli::Command,
+    },
     /// Keep the hub running in the background
     Service {
         #[command(subcommand)]
@@ -35,6 +42,12 @@ enum Command {
         /// Let Claude Code use the Gossip tools without asking
         #[arg(long)]
         allow_tools: bool,
+        /// Enable shared memory tools for all local agents using this hub
+        #[arg(long, conflicts_with_all = ["remove", "plan"])]
+        memory: bool,
+        /// Hide the shared memory tools again
+        #[arg(long, conflicts_with_all = ["memory", "remove", "plan"])]
+        no_memory: bool,
         /// Undo an earlier setup
         #[arg(long)]
         remove: bool,
@@ -80,6 +93,7 @@ fn client_ids() -> clap::builder::PossibleValuesParser {
 async fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Serve(options) => serve(options).await,
+        Command::Memory { action } => memory_cli::run(action).await,
         Command::Service { action } => match action {
             ServiceAction::Install(options) => service::install(options).await,
             ServiceAction::Remove => service::remove(),
@@ -88,6 +102,8 @@ async fn main() -> Result<()> {
             url,
             only,
             allow_tools,
+            memory,
+            no_memory,
             remove,
             yes,
             plan,
@@ -97,6 +113,8 @@ async fn main() -> Result<()> {
                 return setup::print_plan(&only, &options);
             }
             setup::run(setup::Setup {
+                memory,
+                no_memory,
                 url,
                 only,
                 remove,
@@ -119,6 +137,8 @@ async fn serve(options: Serve) -> Result<()> {
         listen,
         db,
         wakes_per_hour,
+        memory,
+        semantic,
     } = options;
     let token = Config::load()?.token;
     if token.is_none() && !listen.ip().is_loopback() {
@@ -143,12 +163,22 @@ async fn serve(options: Serve) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("cannot listen on {listen}"))?;
+    let hub = Hub::new(store, token, user_key, memory)?;
     // Stdout is for the logs, which are JSON.
     eprintln!(
         "Gossip hub on http://{}, messages in {}",
         listener.local_addr()?,
         db.display()
     );
-    axum::serve(listener, router(Hub::new(store, token, user_key))).await?;
+    if semantic {
+        // FastEmbed defaults to a working-directory cache. Keep it out of projects.
+        match std::env::set_current_dir(config::dir()?) {
+            Ok(()) => hub.start_encoder(),
+            Err(error) => {
+                eprintln!("Cannot access the model cache ({error}). Using keyword search.")
+            }
+        }
+    }
+    axum::serve(listener, router(hub)).await?;
     Ok(())
 }

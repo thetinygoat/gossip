@@ -9,6 +9,9 @@ pub const DEFAULT_URL: &str = "http://127.0.0.1:7717";
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
     pub url: Option<String>,
+    /// Agent opt-in is specific to this hub, even when GOSSIP_URL changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
 }
