@@ -169,6 +169,19 @@ The hub combines SQLite full-text search and vector similarity. Keyword search
 works during download and if loading fails. Existing active memories are indexed
 in the background. Omit `--semantic` to use only keyword search.
 
+`--semantic` needs `--memory`, and only the hub machine downloads the model.
+`gossip setup` has no `--semantic` option and never downloads it.
+
+**If the download fails,** run the same `gossip service install` command again with
+all your options. This restarts the hub, which tries again and reuses any files that
+finished downloading. To see what went wrong, look in the hub's log for
+`could not initialize semantic search`. On macOS, the log is `~/.gossip/hub.log`. On
+Linux, run `journalctl --user -u gossip`.
+
+The model is saved in `~/.gossip/.fastembed_cache`, unless `HF_HOME` or
+`FASTEMBED_CACHE_DIR` is set for the hub. To free the space, reinstall the service
+without `--semantic`, then delete that folder. Your memories aren't affected.
+
 ### Inspect or remove a memory
 
 Use the CLI on the hub machine with a local URL. These commands use the same
@@ -183,6 +196,13 @@ gossip memory supersede 12 'The illustration now features a fox.' 'Design review
 gossip memory forget 13 'Launch cancelled'
 gossip memory list --all
 ```
+
+`remember` takes two options:
+
+- `--ttl-days 30` makes the memory expire after 30 days. Without it, the memory doesn't expire.
+- `--distinct-from 12,15` saves a memory that resembles existing ones. If `remember`
+  returns `related` memories, nothing was saved. Review them, then pass their IDs here
+  to keep them all.
 
 Use the IDs returned by your hub. `list --all` includes expired, forgotten and
 superseded entries. Use `--before ID` for the next page. To permanently delete a
